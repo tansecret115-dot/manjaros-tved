@@ -14,8 +14,8 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Space+Grotesk:wght@400;500;600;700&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="styles.css?v=a5e4e13">
-  <script defer src="app.js?v=a5e4e13"></script>
+  <link rel="stylesheet" href="styles.css?v=20261205b">
+  <script defer src="app.js?v=20261205b"></script>
 </head>
 <body>
   <a class="skip-link" href="#main">Skip to content</a>
@@ -241,8 +241,8 @@
             </figure>
             <figure class="compare-pane">
               <div class="compare-media">
-                <video id="cmp-render" muted loop playsinline preload="metadata" poster="assets/roomscan-final-poster.jpg">
-                  <source src="assets/roomscan-final-383fd68.mp4" type="video/mp4">
+                <video id="cmp-render" loop playsinline preload="metadata" poster="assets/roomscan-final-poster.jpg">
+                  <source src="assets/roomscan-final-audio-20261205.mp4" type="video/mp4">
                 </video>
                 <span class="compare-label"><b>render</b> roomscan.veg → tved</span>
                 <span class="compare-tag accent">processed</span>
@@ -256,6 +256,10 @@
               <svg class="icon-play" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 6 9 6-9 6V6Z" fill="currentColor"/></svg>
               <svg class="icon-pause" viewBox="0 0 24 24" aria-hidden="true"><path d="M8 6v12M16 6v12" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></svg>
             </button>
+            <button class="icon-btn compare-audio" id="cmp-mute" type="button" aria-label="Mute render audio" title="Mute render audio">
+              <svg class="vol-on" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9h4l4-4v14l-4-4H4V9Z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M15.5 8.5a5 5 0 0 1 0 7M18 6a8.5 8.5 0 0 1 0 12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+              <svg class="vol-off" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9h4l4-4v14l-4-4H4V9Z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="m16 9 5 6m0-6-5 6" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+            </button>
             <div class="compare-scrub">
               <input id="cmp-range" type="range" min="0" max="100" value="0" step="0.01" aria-label="Comparison timeline">
               <div class="scrub-meta"><span id="cmp-time">00:00 / 00:16</span><span>source loops · render excerpt</span></div>
@@ -265,7 +269,7 @@
         <div class="compare-foot" data-reveal>
           <span><b>Left:</b> 96_raw_version.56cd8830.mp4</span>
           <span><b>Right:</b> roomscan final output (excerpt)</span>
-          <span>Audio omitted from the web preview.</span>
+          <span>Audio from the render · source muted.</span>
         </div>
       </div>
     </section>
@@ -277,7 +281,7 @@
             <p class="section-kicker"><span class="status-dot"></span> Runs in this tab</p>
             <h2>Test tved<br>without installing it.</h2>
           </div>
-          <p class="head-note">A real parser for the tved project format runs in your browser with a canvas preview. Edit the text, load your own image, video, or audio, and press play. Audio from the media follows the project's <code>audio</code> lines. No uploads, no accounts. The native C binary still handles final ffmpeg renders.</p>
+          <p class="head-note">A real parser for the tved project format runs in your browser with a canvas preview. Edit the text, load your own image, video, or audio, and press play. Audio from the media follows the project's <code>audio</code> lines, and loading a longer file automatically extends the project length. No uploads, no accounts. The native C binary still handles final ffmpeg renders.</p>
         </div>
 
         <div class="lab-shell" data-reveal>

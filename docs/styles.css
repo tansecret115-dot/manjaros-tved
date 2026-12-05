@@ -430,6 +430,10 @@ button { color: inherit; }
 .video-click { position: absolute; inset: 0; z-index: 3; border: 0; background: transparent; cursor: pointer; }
 .compare-pane figcaption { padding: 12px 14px; color: var(--muted-2); font-family: var(--mono); font-size: 9px; }
 .compare-controls { display: flex; align-items: center; gap: 16px; padding: 16px; border-top: 1px solid var(--line); background: #0f1117; }
+.compare-audio { flex: 0 0 auto; }
+.compare-audio .vol-off { display: none; }
+.compare-audio.is-muted .vol-on { display: none; }
+.compare-audio.is-muted .vol-off { display: block; }
 .round-play {
   width: 48px; height: 48px; display: grid; place-items: center; flex: 0 0 auto;
   border: 1px solid rgba(255,195,90,.28); border-radius: 50%;

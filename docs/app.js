@@ -96,7 +96,24 @@
   const cmpPlay = $("#cmp-play");
   const cmpRange = $("#cmp-range");
   const cmpTime = $("#cmp-time");
+  const cmpMute = $("#cmp-mute");
   let cmpPlaying = false;
+
+  const updateCmpAudioButton = () => {
+    if (!cmpMute || !cmpRender) return;
+    const muted = cmpRender.muted;
+    cmpMute.classList.toggle("is-muted", muted);
+    const label = muted ? "Unmute render audio" : "Mute render audio";
+    cmpMute.setAttribute("aria-label", label);
+    cmpMute.title = label;
+  };
+  if (cmpRender) cmpRender.muted = false;
+  cmpMute?.addEventListener("click", () => {
+    if (!cmpRender) return;
+    cmpRender.muted = !cmpRender.muted;
+    updateCmpAudioButton();
+  });
+  updateCmpAudioButton();
 
   const setCompareButton = () => cmpPlay?.classList.toggle("is-playing", cmpPlaying);
 
@@ -498,6 +515,38 @@ audio 1 0 8 demo vol=0.8`
       if (labStatus) labStatus.textContent = `parse error: ${err.message}`;
       return false;
     }
+  }
+
+  function fitProjectToMediaDuration(duration) {
+    if (!state.project || !labSource || !Number.isFinite(duration) || duration <= 0) return;
+    const oldLength = state.project.length;
+    if (duration <= oldLength + 0.02) return;
+    let text = labSource.value;
+    let replacedLength = false;
+    text = text.replace(/^(\s*length\s+)([0-9.]+)(.*)$/m, (_m, pre, _val, rest) => {
+      replacedLength = true;
+      return `${pre}${duration.toFixed(3)}${rest}`;
+    });
+    if (!replacedLength) {
+      text = text.replace(/^(\s*fps\s+[0-9.]+.*)$/m, `$1\nlength ${duration.toFixed(3)}`);
+    }
+    text = text.split("\n").map((line) => {
+      const clean = stripComment(line).trim();
+      if (!clean) return line;
+      const tokens = tokenize(clean);
+      if (!tokens.length || !["video", "audio", "color", "text"].includes(tokens[0])) return line;
+      const start = Number.parseFloat(tokens[2]);
+      const len = Number.parseFloat(tokens[3]);
+      if (!Number.isFinite(start) || !Number.isFinite(len)) return line;
+      if (Math.abs(start + len - oldLength) > 0.03) return line;
+      return line.replace(/^(\s*(?:video|audio|color|text)\s+\S+\s+\S+\s+)([0-9.]+)(.*)$/, (_m, pre, _val, rest) =>
+        `${pre}${duration.toFixed(3)}${rest}`);
+    }).join("\n");
+    if (text === labSource.value) return;
+    labSource.value = text;
+    updateLineNumbers();
+    setProjectFromText(text, { resetTime: false });
+    if (labStatus) labStatus.textContent = `project fitted to ${fmtTime(duration, 2)}`;
   }
 
   function makeCanvas(w, h) {
@@ -1226,6 +1275,7 @@ audio 1 0 8 demo vol=0.8`
         source.audioAvailable = true;
         stageAudioBadge();
         updateVolumeUI();
+        fitProjectToMediaDuration(video.duration);
         state.dirty = true;
         seekPreviewAudio(state.time);
         syncPreviewAudio(state.time);
@@ -1249,6 +1299,7 @@ audio 1 0 8 demo vol=0.8`
         source.audioAvailable = true;
         stageAudioBadge();
         updateVolumeUI();
+        fitProjectToMediaDuration(audio.duration);
         state.dirty = true;
         seekPreviewAudio(state.time);
         syncPreviewAudio(state.time);
