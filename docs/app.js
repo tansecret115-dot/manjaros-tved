@@ -151,19 +151,31 @@
 
   /* ---------------------------------------------------------------- download metadata */
   (async () => {
+    let buf = null;
+    // Prefer the current main-branch source; fall back to the copy shipped with the site.
     try {
-      const res = await fetch("tved.c", { cache: "no-store" });
-      if (!res.ok) return;
-      const buf = await res.arrayBuffer();
-      const sizeEl = $("#file-size");
-      if (sizeEl) sizeEl.textContent = `${(buf.byteLength / 1024).toFixed(0)} KB`;
-      if (window.crypto?.subtle) {
-        const digest = await crypto.subtle.digest("SHA-256", buf);
-        const hex = Array.from(new Uint8Array(digest)).map((b) => b.toString(16).padStart(2, "0")).join("");
-        const hashEl = $("#file-hash");
-        if (hashEl) hashEl.textContent = `${hex.slice(0, 16)}…`;
-      }
-    } catch { /* local file:// fallback */ }
+      const live = await fetch("https://raw.githubusercontent.com/tansecret115-dot/manjaros-tved/main/tved.c", { cache: "no-store" });
+      if (live.ok) buf = await live.arrayBuffer();
+    } catch { /* offline or blocked */ }
+    if (!buf) {
+      try {
+        const local = await fetch("tved.c", { cache: "no-store" });
+        if (local.ok) buf = await local.arrayBuffer();
+      } catch { /* file:// fallback */ }
+    }
+    if (!buf) return;
+    const sizeEl = $("#file-size");
+    if (sizeEl) sizeEl.textContent = `${(buf.byteLength / 1024).toFixed(0)} KB`;
+    try {
+      const blobUrl = URL.createObjectURL(new Blob([buf], { type: "text/x-c" }));
+      $$('a[href="tved.c"]').forEach((a) => a.setAttribute("href", blobUrl));
+    } catch { /* direct link still works */ }
+    if (window.crypto?.subtle) {
+      const digest = await crypto.subtle.digest("SHA-256", buf);
+      const hex = Array.from(new Uint8Array(digest)).map((b) => b.toString(16).padStart(2, "0")).join("");
+      const hashEl = $("#file-hash");
+      if (hashEl) hashEl.textContent = `${hex.slice(0, 16)}…`;
+    }
   })();
 
   /* ---------------------------------------------------------------- effect compare cards */

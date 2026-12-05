@@ -6,6 +6,14 @@
   <strong>A tiny text-driven video editor that reads VEGAS Pro projects and renders them with ffmpeg.</strong>
 </p>
 
+<p align="center">
+  <a href="https://tansecret115-dot.github.io/manjaros-tved/"><strong>Website</strong></a>
+  ·
+  <a href="https://github.com/tansecret115-dot/manjaros-tved">GitHub</a>
+  ·
+  <a href="https://tansecret115-dot.github.io/manjaros-tved/tved.c">Download tved.c</a>
+</p>
+
 ---
 
 `tved` is a single-file C video editor. A project is just a text file: one line for each clip, effect, generator, and setting. That makes timelines easy to generate, diff, edit in a terminal, or keep in version control.
