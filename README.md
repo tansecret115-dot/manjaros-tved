@@ -218,7 +218,7 @@ Common options:
 ## Credits
 
 - Original **tved** by **zkmx** on Discord.
-- This repository is a modified fork maintained by **tansecret115-dot**.
+- Modified fork maintained by **manjaroperson** on Discord / **tansecret115-dot** on GitHub.
 - Built around [ffmpeg](https://ffmpeg.org/).
 
 ---
