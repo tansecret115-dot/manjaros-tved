@@ -195,6 +195,7 @@ enum {
     FXE_ECHO, FXE_SHAKE, FXE_VIGNETTE, FXE_CROP,
     FXE_LEVELS, FXE_CHROMAKEY,
     FXE_GHOST, FXE_LINEDRAW, FXE_GLOWPRO, FXE_WIGGLE, FXE_FISHEYE, FXE_DUOCHROME,
+    FXE_SHADOW3D,
     /* legacy tved effects, kept so older projects and the short text options still work */
     FXE_SWIRL_DEG, FXE_BULGE, FXE_WAVE_PIX, FXE_SHARPEN, FXE_UNSHARP, FXE_PIXELATE,
     FXE_MIRROR, FXE_FLIP, FXE_EDGES, FXE_CONV
@@ -713,6 +714,18 @@ static int fx_parse(Project *P, int ln, Clip *c, const char *s)
         double d[6] = {0.31,0,0.31, 0,1,0};
         for (int k = 0; k < 6; k++) q[k] = nv > k ? fx_clamp(q[k], 0, 1) : d[k];
         q[6] = nv > 6 ? fx_clamp(q[6], 0, 1) : 1;
+    }
+    else if (!strcmp(n, "3dshadow") || !strcmp(n, "shadow3d") || !strcmp(n, "roomshadow")) {
+        f->type = FXE_SHADOW3D;
+        double d[7] = {0.86, 2, 3, 1, 4, 0.6, 0.55};
+        for (int k = 0; k < 7; k++) q[k] = nv > k ? q[k] : d[k];
+        q[0] = fx_clamp(q[0], 0.4, 0.98);
+        q[1] = fx_clamp(q[1], 0, 20);
+        q[2] = fx_clamp(q[2], 0, 20);
+        q[3] = fx_clamp(q[3], 0, 20);
+        q[4] = fx_clamp(q[4], 1, 6);
+        q[5] = fx_clamp(q[5], 0, 5);
+        q[6] = fx_clamp(q[6], 0, 1);
     }
     else if (!strcmp(n, "seccc") || !strcmp(n, "colorcorrectorsecondary") || !strcmp(n, "secondary")) {
         f->type = FXE_SECCC;
@@ -2597,6 +2610,55 @@ static void effects(Str *f, Project *P, Clip *c, int w, int h, const char *workd
                   "b='clip(b(X,Y)*(%s),0,255)':a='alpha(X,Y)'",
                sh.s, sh.s, sh.s);
             sfree(&sh);
+            break;
+        }
+        case FXE_SHADOW3D: {
+            double scale = fx_clamp(e->p[0], 0.4, 0.98);
+            int cw = even(w * scale), ch = even(h * scale);
+            if (cw > w) cw = w;
+            if (ch > h) ch = h;
+            if (cw < 4 || ch < 4) break;
+            int mx = (w - cw) / 2, my = (h - ch) / 2;
+            int layers = (int)lround(fx_clamp(e->p[4], 1, 6));
+            double dx0 = fx_clamp(e->p[1], 0, 20) * w / 100.0;
+            double dy0 = fx_clamp(e->p[2], 0, 20) * h / 100.0;
+            double step = fx_clamp(e->p[3], 0, 20) * fmin(w, h) / 100.0;
+            double blur = fx_clamp(e->p[5], 0, 5) * fmin(w, h) / 100.0;
+            double op = fx_clamp(e->p[6], 0, 1);
+            int maxx = w - cw, maxy = h - ch;
+            char raw[8][40], sh[8][40], card[40];
+            for (int i = 0; i < layers + 1; i++) {
+                char suf[16];
+                snprintf(suf, sizeof suf, "3r%d", i);
+                fx_label(raw[i], sizeof raw[i], lbl, idx, suf);
+            }
+            snprintf(card, sizeof card, "fx%d_%d_3card", lbl, idx);
+            sa(f, ",scale=%d:%d,format=rgba,split=%d", cw, ch, layers + 1);
+            for (int i = 0; i < layers + 1; i++) sa(f, "[%s]", raw[i]);
+            sa(f, ";");
+            sa(f, "[%s]pad=%d:%d:%d:%d:color=black@0[%s];", raw[0], w, h, mx, my, card);
+            for (int i = 0; i < layers; i++) {
+                int ox = mx + (int)lround(dx0 + i * step);
+                int oy = my + (int)lround(dy0 + i * step);
+                if (ox < 0) ox = 0;
+                if (oy < 0) oy = 0;
+                if (ox > maxx) ox = maxx;
+                if (oy > maxy) oy = maxy;
+                fx_label(sh[i], sizeof sh[i], lbl, idx, (char[]){'3','s','0' + i, 0});
+                sa(f, "[%s]colorchannelmixer=rr=0:rg=0:rb=0:gr=0:gg=0:gb=0:br=0:bg=0:bb=0:aa=%.5f",
+                   raw[i + 1], op);
+                if (blur > 0.05) sa(f, ",gblur=sigma=%.4f", blur);
+                sa(f, ",pad=%d:%d:%d:%d:color=black@0[%s];", w, h, ox, oy, sh[i]);
+            }
+            char cur[40];
+            snprintf(cur, sizeof cur, "%s", sh[layers - 1]);
+            for (int i = layers - 2; i >= 0; i--) {
+                char nxt[40];
+                snprintf(nxt, sizeof nxt, "fx%d_%d_3o%d", lbl, idx, i);
+                sa(f, "[%s][%s]overlay=0:0:format=auto[%s];", cur, sh[i], nxt);
+                snprintf(cur, sizeof cur, "%s", nxt);
+            }
+            sa(f, "[%s][%s]overlay=0:0:format=auto", cur, card);
             break;
         }
         case FXE_GHOST: {
@@ -5311,6 +5373,7 @@ static const char *vfx_type_name(int t)
     case FXE_WIGGLE: return "ME Wiggle";
     case FXE_FISHEYE: return "V4 Fish Eye";
     case FXE_DUOCHROME: return "AE DuoChrome";
+    case FXE_SHADOW3D: return "3D Shadow";
     case FXE_MIRROR: return "Mirror";
     case FXE_FLIP: return "Flip";
     case FXE_CONV: return "Convolution Kernel";
@@ -5463,6 +5526,11 @@ static void emit_vfx(Str *b, const VFx *v)
         sa(b, " fx=\"duochrome:");
         for (int i = 0; i < 6; i++) sa(b, "%s%.9g", i ? "," : "", v->prm[i]);
         sa(b, ",%.9g\"", v->prm[6]);
+        break;
+    case FXE_SHADOW3D:
+        sa(b, " fx=\"3dshadow:");
+        for (int i = 0; i < 7; i++) sa(b, "%s%.9g", i ? "," : "", v->prm[i]);
+        sa(b, "\"");
         break;
     case FXE_GLOW:
         sa(b, " fx=\"glow:");
@@ -6231,6 +6299,7 @@ static void usage(void)
          "    chromakey=R,G,B,LOW,HIGH,BLUR[,SHOWMASK]\n"
          "    aeghost=AMOUNT,RADIUS,R,G,B linedraw=MODE,R,G,B,STRENGTH glowpro=RADIUS,INTENSITY,R,G,B\n"
          "    wiggle=AMOUNT,FREQ,SPEED fisheye=AMOUNT,CX,CY duochrome=R0,G0,B0,R1,G1,B1[,MIX]\n"
+         "    3dshadow=SCALE,DX%,DY%,DEPTH%,LAYERS,BLUR%,OPACITY  floating card with an extruded shadow\n"
          "    deform=14 values|divided|multiplied|shear-horizontally|... vswirl=AMOUNT,CX,CY,SX,SY vwave=FX,FY,AX,AY,PHX,PHY\n"
          "    cookie=SHAPE,METHOD,SIZE,FEATHER,BORDER,REPX,REPY,CX,CY,R,G,B\n"
          "    spherize=AMOUNT,CX,CY,SX,SY vpinch=AMOUNT,CX,CY,SX,SY\n"

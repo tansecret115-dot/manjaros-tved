@@ -278,6 +278,16 @@ media demo assets/demo-source.jpg
 
 color 1 0 8 #050506
 video 2 0 8 demo x=0 y=0 w=640 h=360 fx="linedraw:0,1,0.84,0.62,0.7"
+audio 1 0 8 demo vol=0.8`,
+    shadow3d: `# floating 3D shadow / roomscan card
+size 640x360
+fps 30
+length 8
+
+media demo assets/demo-source.jpg
+
+color 1 0 8 #1c232c
+video 2 0 8 demo x=0 y=0 w=640 h=360 fx="3dshadow:0.84,2,3,1,5,0.5,0.6"
 audio 1 0 8 demo vol=0.8`
   };
 
@@ -972,6 +982,41 @@ audio 1 0 8 demo vol=0.8`
     return out;
   }
 
+  function applyShadow3d(canvas, fx) {
+    const w = canvas.width, h = canvas.height;
+    const scale = clamp(fx.params[0] ?? 0.86, 0.4, 0.98);
+    const cw = Math.max(4, Math.round(w * scale));
+    const ch = Math.max(4, Math.round(h * scale));
+    const card = makeCanvas(cw, ch);
+    card.getContext("2d").drawImage(canvas, 0, 0, cw, ch);
+    const shadow = makeCanvas(cw, ch);
+    const sctx = shadow.getContext("2d");
+    sctx.drawImage(card, 0, 0);
+    sctx.globalCompositeOperation = "source-in";
+    sctx.fillStyle = "#000";
+    sctx.fillRect(0, 0, cw, ch);
+    const out = makeCanvas(w, h);
+    const ctx = out.getContext("2d");
+    const mx = (w - cw) / 2, my = (h - ch) / 2;
+    const dx = clamp(fx.params[1] ?? 2, 0, 20) * w / 100;
+    const dy = clamp(fx.params[2] ?? 3, 0, 20) * h / 100;
+    const step = clamp(fx.params[3] ?? 1, 0, 20) * Math.min(w, h) / 100;
+    const layers = Math.round(clamp(fx.params[4] ?? 4, 1, 6));
+    const blur = clamp(fx.params[5] ?? 0.5, 0, 5) * Math.min(w, h) / 100;
+    const opacity = clamp(fx.params[6] ?? 0.6, 0, 1);
+    for (let i = layers - 1; i >= 0; i--) {
+      const ox = clamp(Math.round(mx + dx + i * step), 0, w - cw);
+      const oy = clamp(Math.round(my + dy + i * step), 0, h - ch);
+      ctx.save();
+      ctx.globalAlpha = opacity;
+      if (blur > 0.05) ctx.filter = `blur(${blur}px)`;
+      ctx.drawImage(shadow, ox, oy);
+      ctx.restore();
+    }
+    ctx.drawImage(card, Math.round(mx), Math.round(my));
+    return out;
+  }
+
   function applyFx(canvas, fx, time) {
     switch (fx.name) {
       case "levels": return applyLevels(canvas, fx);
@@ -987,6 +1032,7 @@ audio 1 0 8 demo vol=0.8`
       case "vignette": return applyVignette(canvas, fx);
       case "film": return applyFilm(canvas, fx, time);
       case "tv": return applyTV(canvas, fx, time);
+      case "3dshadow": case "shadow3d": case "roomshadow": return applyShadow3d(canvas, fx);
       default: return canvas;
     }
   }
