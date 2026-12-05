@@ -204,6 +204,7 @@ Common options:
 - `--vb RATE`, `--ab RATE` — bitrates for encoders without CRF
 - `--chunk SEC`, `-j N` — chunk length and parallel jobs
 - `--seek` — per-clip input seeking for media from all over a long file
+- `--music FILE` — replace all MP3/WAV music media with one file
 - `--no-audio`, `--keep`, `--print`
 
 ## How it works

@@ -123,6 +123,15 @@ static int is_image(const char *p)
            ends_with_ci(p, ".bmp") || ends_with_ci(p, ".webp");
 }
 
+static int is_music_path(const char *p)
+{
+    return ends_with_ci(p, ".mp3") || ends_with_ci(p, ".wav") || ends_with_ci(p, ".m4a") ||
+           ends_with_ci(p, ".aac") || ends_with_ci(p, ".flac") || ends_with_ci(p, ".ogg") ||
+           ends_with_ci(p, ".wma") || ends_with_ci(p, ".opus");
+}
+
+static void abs_path(const char *in, char *out, size_t n);
+
 /* "12.5", "12.5s", "1:02.5", "1:00:02" -> seconds */
 static int parse_time(const char *s, double *out)
 {
@@ -1029,7 +1038,7 @@ static void parse_clip(Project *P, int ln, char **t, int n)
     }
 }
 
-static int load_project(Project *P, const char *file)
+static int load_project(Project *P, const char *file, const char *music)
 {
     memset(P, 0, sizeof *P);
     P->W = 1280; P->H = 720; P->fps = 25; P->ar = 44100; P->rubberband = 0;
@@ -1104,6 +1113,12 @@ static int load_project(Project *P, const char *file)
         }
     }
     fclose(f);
+    if (music && *music) {
+        char mp[2048];
+        abs_path(music, mp, sizeof mp);
+        for (int i = 0; i < P->nm; i++)
+            if (is_music_path(P->m[i].path)) snprintf(P->m[i].path, sizeof P->m[i].path, "%s", mp);
+    }
     if (P->font[0] && access(P->font, R_OK) != 0) perr(P, 0, "font file not found: %s", P->font);
     for (int i = 0; i < P->nm; i++) {
         if (access(P->m[i].path, R_OK) != 0) perr(P, P->m[i].line, "media file not found: %s", P->m[i].path);
@@ -1371,7 +1386,7 @@ static void draw_timeline(Project *P, int width)
 /* -------------------------------------------------------------- rendering */
 
 typedef struct {
-    const char *out, *vcodec, *preset, *vb, *ab;
+    const char *out, *vcodec, *preset, *vb, *ab, *music;
     int crf, W, H, jobs, keep, print_only, quiet, no_audio, scale_given, shared;
     double from, to, chunk;
 } Opt;
@@ -4856,6 +4871,7 @@ typedef struct {
 static const char *VIDEO_EXTS[] = {".mp4", ".mov", ".mkv", ".avi", ".wmv", ".m4v", ".mpg", ".mpeg", ".mts", ".m2ts",
                                    ".webm", ".3gp", ".ts", ".flv", ".png", ".jpg", ".jpeg", ".bmp", ".webp", NULL};
 static const char *AUDIO_EXTS[] = {".wav", ".mp3", ".m4a", ".aac", ".flac", ".ogg", ".wma", ".opus", NULL};
+static const char *MUSIC_EXTS[] = {".mp3", ".wav", ".m4a", ".aac", ".flac", ".ogg", ".wma", ".opus", NULL};
 
 static int has_ext(const char *p, const char **list)
 {
@@ -5182,6 +5198,26 @@ static void emit_vfx(Str *b, const VFx *v)
     }
 }
 
+/* --music on a plain .tved project: replace all music-source media paths with one file. */
+static int apply_music_paths(Project *P, const char *music)
+{
+    if (!music || !*music) return 0;
+    char mp[2048];
+    abs_path(music, mp, sizeof mp);
+    if (access(mp, R_OK)) {
+        fprintf(stderr, "tved: replacement file cannot be opened: %s\n", mp);
+        return -1;
+    }
+    int replaced = 0;
+    for (int i = 0; i < P->nm; i++) {
+        if (!is_music_path(P->m[i].path)) continue;
+        snprintf(P->m[i].path, sizeof P->m[i].path, "%s", mp);
+        replaced = 1;
+    }
+    if (!replaced) fprintf(stderr, "tved: warning: no music source found in project\n");
+    return replaced;
+}
+
 /* Convert: returns the tved project text (caller frees), or NULL on a fatal error. */
 static char *veg_to_tved(const char *vegfile, VegOpt *O)
 {
@@ -5229,7 +5265,7 @@ static char *veg_to_tved(const char *vegfile, VegOpt *O)
         if (access(mpath, R_OK)) { fprintf(stderr, "tved: replacement file cannot be opened: %s\n", mpath); return NULL; }
         int replaced = 0;
         for (int i = 0; i < V.nmedia; i++) {
-            if (ends_with_ci(V.mpath[i], ".mp3") || ends_with_ci(V.mpath[i], ".wav")) {
+            if (is_music_path(V.mpath[i])) {
                 snprintf(V.mpath[i], 2048, "%s", mpath);
                 replaced = 1;
             }
@@ -5706,7 +5742,7 @@ static int load_veg_project(Project *P, const char *vegfile, VegOpt *O, char *tm
     snprintf(tmp, tmpn, "%s/tved-import-%ld.tved", td && td[0] ? td : ".", (long)getpid());
     if (!write_file(tmp, text)) { free(text); return 0; }
     free(text);
-    int ok = load_project(P, tmp);
+    int ok = load_project(P, tmp, NULL);
     return ok;
 }
 
@@ -5771,7 +5807,7 @@ static void usage(void)
          "  --media-dir DIR            find the sources in DIR (by file name)\n"
          "  --media NAME=FILE          use FILE for the source called NAME\n"
          "  --all-media FILE           use FILE for every source\n"
-         "  --music (path to audio/video here)   replace MP3/WAV music sources (optional)\n"
+         "  --music (path to audio/video here)   replace MP3/WAV music sources (optional; also works on .tved render/frame)\n"
          "  -m1 FILE -m2 ...           replace the 1st, 2nd... video source (numbered by first use)\n"
          "  -a1 FILE -a2 ...           the same for audio sources\n"
          "  --skip-audio NAME          leave out that source's sound (repeatable)\n"
@@ -5781,6 +5817,7 @@ static void usage(void)
          "  --last-in-front  --blend TRACK=MODE  --font FILE  --coord WxH  --time-unit N (default 1e7)\n"
          "\n"
          "render / frame options:\n"
+         "  --music FILE        on a .tved project, replace MP3/WAV/audio-only sources\n"
          "  --from T --to T     render only part of the timeline\n"
          "  --size WxH          output size (positions scale with it); --preview = half size + ultrafast\n"
          "  --preset NAME       libx264/libx265 speed: ultrafast superfast veryfast faster fast medium slow\n"
@@ -5885,6 +5922,7 @@ static int parse_opts(Opt *o, Project *P, int argc, char **argv, int i)
             if (sscanf(v, "%d%c%d", &w, &x, &h) != 3 || w < 16 || h < 16) goto bad;
             o->W = w & ~1; o->H = h & ~1; o->scale_given = 1;
         }
+        else if (!strcmp(a, "--music")) { NEEDV(); o->music = v; }
         else if (!strcmp(a, "--preview")) preview = 1;
         else if (!strcmp(a, "--preset")) {
             NEEDV();
@@ -6070,7 +6108,7 @@ static int capture_load(Project *P, const char *path, char *err, size_t errn)
     int old = dup(STDERR_FILENO);
     int fd = open(ep, O_WRONLY | O_CREAT | O_TRUNC, 0600);
     if (fd >= 0 && old >= 0) dup2(fd, STDERR_FILENO);
-    int ok = load_project(P, path);
+    int ok = load_project(P, path, NULL);
     fflush(stderr);
     if (fd >= 0 && old >= 0) { dup2(old, STDERR_FILENO); close(old); close(fd); }
     err[0] = 0;
@@ -7077,6 +7115,31 @@ static int ed_save(Ed *E)
     return 1;
 }
 
+static void ed_replace_music(Ed *E, const char *music)
+{
+    char mp[2048];
+    abs_path(music, mp, sizeof mp);
+    int replaced = 0;
+    for (int i = 0; i < E->L.n; i++) {
+        char *line = E->L.v[i];
+        if (strncmp(line, "media", 5) || !isspace((unsigned char)line[5])) continue;
+        char *tmp = strdup(line);
+        if (!tmp) continue;
+        char *t[4];
+        int bad = 0, n = tokenize(tmp, t, 4, &bad);
+        if (!bad && n >= 3 && has_ext(t[n - 1], MUSIC_EXTS)) {
+            Str nl = {0};
+            sa(&nl, "media %s ", t[1]);
+            quote_tved(&nl, mp);
+            free(E->L.v[i]);
+            E->L.v[i] = nl.s;
+            replaced = 1;
+        }
+        free(tmp);
+    }
+    if (!replaced) fprintf(stderr, "tved: warning: no music source found in project\n");
+}
+
 static int ed_open(Ed *E, const char *file, int argc, char **argv, int from)
 {
     memset(E, 0, sizeof *E);
@@ -7098,6 +7161,8 @@ static int ed_open(Ed *E, const char *file, int argc, char **argv, int from)
     } else {
         tl_load(&E->L, file);
         snprintf(E->path, sizeof E->path, "%s", file);
+        for (int i = from; i + 1 < argc; i++)
+            if (!strcmp(argv[i], "--music")) { ed_replace_music(E, argv[i + 1]); break; }
     }
     if (E->L.n == 0) {
         fprintf(stderr, "tved: %s is empty or missing\n", file);
@@ -7966,6 +8031,8 @@ int main(int argc, char **argv)
     Project P;
     int ok;
     char vegtmp[2300] = "";
+    const char *music_opt = NULL;
+    for (int i = 3; i + 1 < argc; i++) if (!strcmp(argv[i], "--music")) { music_opt = argv[i + 1]; break; }
     if (ends_with_ci(argv[2], ".veg")) {
         VegOpt VO;
         int from = !strcmp(cmd, "frame") ? 5 : 3;
@@ -7974,7 +8041,7 @@ int main(int argc, char **argv)
         ok = load_veg_project(&P, argv[2], &VO, vegtmp, sizeof vegtmp);
         if (vegtmp[0]) unlink(vegtmp);
         if (!ok && !P.nc && !P.errors) return 1;
-    } else ok = load_project(&P, argv[2]);
+    } else ok = load_project(&P, argv[2], music_opt);
 
     if (!strcmp(cmd, "check")) {
         deep_check(&P, 1);   /* even with errors: report everything in one go */
@@ -8002,6 +8069,7 @@ int main(int argc, char **argv)
         if (P.errors) return 1;
         Opt o;
         if (!parse_opts(&o, &P, argc, argv, 5)) return 1;
+        if (o.music && apply_music_paths(&P, o.music) < 0) return 1;
         return render_frame(&P, &o, t, argv[4]);
     }
     if (!strcmp(cmd, "render")) {
@@ -8009,6 +8077,7 @@ int main(int argc, char **argv)
         if (!parse_opts(&o, &P, argc, argv, 3)) return 1;
         if (!o.out) { fprintf(stderr, "tved: render needs -o OUT.mp4\n"); return 1; }
         if (!ok) return 1;
+        if (o.music && apply_music_paths(&P, o.music) < 0) return 1;
         deep_check(&P, 0);
         if (P.errors) { fprintf(stderr, "tved: fix the errors above first (tved check shows everything)\n"); return 1; }
         return render(&P, &o);
