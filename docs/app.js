@@ -1082,18 +1082,27 @@ audio 1 0 8 demo vol=0.8`
 
   function drawTextClip(ctx, clip) {
     const p = state.project;
-    const scale = ctx.canvas.width / p.width;
+    const w = ctx.canvas.width, h = ctx.canvas.height;
+    const scale = w / p.width;
     const size = Number.parseFloat(clip.opts.size ?? 48) * scale;
-    const color = clip.color || "#f3efe6";
-    const x = Number.parseFloat(clip.opts.x ?? p.width / 2) * scale;
-    const y = Number.parseFloat(clip.opts.y ?? p.height / 2) * scale;
+    const color = clip.opts.color || clip.color || "#f3efe6";
+    const hasX = clip.opts.x !== undefined;
+    const hasY = clip.opts.y !== undefined;
+    const ax = String(clip.opts.align || (hasX ? "left" : "center")).toLowerCase();
+    const ay = String(clip.opts.valign || (hasY ? "top" : "middle")).toLowerCase();
+    const x = hasX ? Number.parseFloat(clip.opts.x) * scale :
+      ax === "left" ? 0 : ax === "right" ? w : w / 2;
+    const y = hasY ? Number.parseFloat(clip.opts.y) * scale :
+      ay === "top" ? 0 : ay === "bottom" ? h : h / 2;
     ctx.save();
     ctx.fillStyle = color;
-    ctx.textAlign = clip.opts.x ? "left" : "center";
-    ctx.textBaseline = "middle";
+    ctx.textAlign = ax === "left" ? "left" : ax === "right" ? "right" : "center";
+    ctx.textBaseline = ay === "top" ? "top" : ay === "bottom" ? "bottom" : "middle";
     ctx.font = `600 ${Math.max(10, size)}px "Space Grotesk", sans-serif`;
     const lines = String(clip.text || clip.name || "").split("\\n");
-    lines.forEach((line, i) => ctx.fillText(line, x, y + i * size * 1.15));
+    const lh = size * 1.15;
+    const startY = ay === "bottom" ? y - (lines.length - 1) * lh : y;
+    lines.forEach((line, i) => ctx.fillText(line, x, startY + i * lh));
     ctx.restore();
   }
 

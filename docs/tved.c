@@ -3772,7 +3772,7 @@ static int colorcurves_blob(const OfxParam *p, VFx *v)
     return 1;
 }
 
-typedef struct { int type; long id; char name[128]; double rgba[4]; char text[1024]; char font[128]; int size, align; } VGen;  /* type 1 solid 2 text 3 noise */
+typedef struct { int type; long id; char name[128]; double rgba[4]; char text[1024]; char font[128]; int size, align; double px, py; int has_pos; } VGen;  /* type 1 solid 2 text 3 noise */
 
 typedef struct {
     int track, kind;                     /* kind: 0 audio, 1 video, 2 other */
@@ -5024,6 +5024,12 @@ static int media_cb(Veg *V, const char *g, size_t o, size_t sz, int isl, void *c
                     rtf_font(rtf, G.font, sizeof G.font);
                     G.align = rtf_align(rtf);
                     free(rtf);
+                    if (k >= 0x24) {
+                        double px = rdd(b + k - 0x24), py = rdd(b + k - 0x14);
+                        if (isfinite(px) && isfinite(py) && px >= -2 && px <= 2 && py >= -2 && py <= 2) {
+                            G.px = px; G.py = py; G.has_pos = 1;
+                        }
+                    }
                     G.type = 2;
                 }
             } else if (mem_find(b, bl, NOISE_NAME, 6)) G.type = 3;
@@ -5923,7 +5929,14 @@ static char *veg_to_tved(const char *vegfile, VegOpt *O)
                 quote_tved(&lines, g->text);
                 sa(&lines, " size=%d color=white", px < 8 ? 8 : px);
                 if (g->font[0]) { sa(&lines, " font="); quote_tved(&lines, g->font); }
-                sa(&lines, " align=%s valign=center", g->align == 1 ? "left" : g->align == 2 ? "right" : "center");
+                int ax = g->align == 1 ? 1 : g->align == 2 ? 2 : 0;
+                int ay = 0;
+                if (g->has_pos) {
+                    ax = g->px < 0.34 ? 1 : g->px > 0.66 ? 2 : 0;
+                    ay = g->py < 0.34 ? 2 : g->py > 0.66 ? 1 : 0;
+                }
+                sa(&lines, " align=%s valign=%s", ax == 1 ? "left" : ax == 2 ? "right" : "center",
+                   ay == 1 ? "top" : ay == 2 ? "bottom" : "center");
                 if (vlevel < 0.999) sa(&lines, " opacity=%.6f", vlevel);
                 sa(&lines, "%s%s\n", fxo.s ? fxo.s : "", fdf.s ? fdf.s : "");
             }
