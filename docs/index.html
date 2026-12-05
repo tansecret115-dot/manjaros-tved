@@ -14,8 +14,8 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Space+Grotesk:wght@400;500;600;700&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="styles.css?v=20261205i">
-  <script defer src="app.js?v=20261205i"></script>
+  <link rel="stylesheet" href="styles.css?v=20261205j">
+  <script defer src="app.js?v=20261205j"></script>
 </head>
 <body>
   <a class="skip-link" href="#main">Skip to content</a>
@@ -281,7 +281,7 @@
             <p class="section-kicker"><span class="status-dot"></span> Runs in this tab</p>
             <h2>Test tved<br>without installing it.</h2>
           </div>
-          <p class="head-note">A real parser for the tved project format runs in your browser with a canvas preview. Edit the text, load your own image, video, or audio, and press play. Audio from the media follows the project's <code>audio</code> lines, and loading a longer file automatically extends the project length. No uploads, no accounts. The native C binary still handles final ffmpeg renders.</p>
+          <p class="head-note">A real parser for the tved project format runs in your browser with a canvas preview. Edit the text, load your own image, video, or audio, and press play. Audio from the media follows the project's <code>audio</code> lines, and loading a longer file automatically extends the project length. No uploads, no accounts. You can also render the preview directly to a video file in the browser and watch the render log. The native C binary remains available for final ffmpeg renders.</p>
         </div>
 
         <div class="lab-shell" data-reveal>
@@ -316,6 +316,12 @@
                     <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 6 9 6-9 6V6Z" fill="currentColor"/></svg>
                     Run
                   </button>
+                  <button class="btn btn-mini btn-primary" type="button" id="lab-render">
+                    <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="7" fill="none" stroke="currentColor" stroke-width="1.8"/><circle cx="12" cy="12" r="3" fill="currentColor"/></svg>
+                    Render video
+                  </button>
+                  <button class="btn btn-mini btn-quiet" type="button" id="lab-stop-render" hidden>Stop</button>
+                  <a class="btn btn-mini btn-quiet" id="lab-download-video" hidden download>Download .webm</a>
                   <button class="btn btn-mini btn-quiet" type="button" id="lab-copy">Copy</button>
                   <button class="btn btn-mini btn-quiet" type="button" id="lab-download">Download .tved</button>
                 </div>
@@ -368,6 +374,18 @@
               </div>
               <p class="lab-disclaimer">Browser preview only. Audio comes from the loaded video or audio file and follows the project's <code>audio</code> lines. Final renders use the C binary and ffmpeg, so some effects and pixel formats may look different.</p>
             </div>
+          </div>
+          <div class="render-console">
+            <div class="render-console-head">
+              <div><span class="console-dot"></span> render log</div>
+              <div class="render-console-actions">
+                <span id="lab-render-status">ready</span>
+                <button class="copy-btn" type="button" id="lab-log-copy">copy log</button>
+                <button class="copy-btn" type="button" id="lab-log-clear">clear</button>
+              </div>
+            </div>
+            <div class="render-progress"><span id="lab-render-progress"></span></div>
+            <pre id="render-log">Ready. Edit the project and press Render video.</pre>
           </div>
         </div>
       </div>

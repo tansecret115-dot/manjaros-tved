@@ -327,6 +327,12 @@ audio 1 0 8 demo vol=0.8`
   const labTimeline = $("#lab-timeline");
   const labEffectCount = $("#lab-effect-count");
   const labDrop = $("#lab-drop");
+  const labRender = $("#lab-render");
+  const labStopRender = $("#lab-stop-render");
+  const labDownloadVideo = $("#lab-download-video");
+  const renderLogEl = $("#render-log");
+  const renderStatusEl = $("#lab-render-status");
+  const renderProgressEl = $("#lab-render-progress");
 
   const source = {
     kind: "demo",
@@ -347,10 +353,21 @@ audio 1 0 8 demo vol=0.8`
     volume: 0.8,
     muted: false,
     lastTs: 0,
+    lastDrawnTime: -1,
     dirty: true,
     previewW: 560,
-    previewH: 315
+    previewH: 315,
+    rendering: false,
+    lastRenderLog: 0
   };
+
+  let mediaRecorder = null;
+  let recordChunks = [];
+  let recordMime = "";
+  let recordUrl = null;
+  let recordCancelled = false;
+  let audioContext = null;
+  const audioDestinations = new WeakMap();
 
   const mediaPool = document.createElement("div");
   mediaPool.id = "lab-media-pool";
@@ -538,6 +555,7 @@ audio 1 0 8 demo vol=0.8`
   }
 
   function setProjectFromText(text, { resetTime = false } = {}) {
+    if (state.rendering) return false;
     try {
       const parsed = parseProject(text);
       if (!parsed.clips.length) throw new Error("no clips found");
@@ -549,6 +567,7 @@ audio 1 0 8 demo vol=0.8`
       if (resetTime || state.time > parsed.length) state.time = 0;
       updateEditorMeta();
       rebuildTimeline();
+      state.lastDrawnTime = -1;
       state.dirty = true;
       syncPreviewAudio(state.time);
       return true;
@@ -1244,6 +1263,240 @@ audio 1 0 8 demo vol=0.8`
     labPlay?.classList.toggle("is-playing", state.playing);
   }
 
+  function logRender(message, level = "") {
+    if (!renderLogEl) return;
+    const now = new Date();
+    const stamp = now.toLocaleTimeString([], { hour12: false, hour: "2-digit", minute: "2-digit", second: "2-digit" });
+    const line = document.createElement("span");
+    if (level) line.className = `log-${level}`;
+    line.textContent = `[${stamp}] ${message}\n`;
+    renderLogEl.appendChild(line);
+    while (renderLogEl.childNodes.length > 260) renderLogEl.removeChild(renderLogEl.firstChild);
+    renderLogEl.scrollTop = renderLogEl.scrollHeight;
+  }
+
+  function setRenderStatus(text) {
+    if (renderStatusEl) renderStatusEl.textContent = text;
+  }
+
+  function setRenderProgress(pct) {
+    if (renderProgressEl) renderProgressEl.style.width = `${clamp(pct, 0, 100)}%`;
+  }
+
+  function pickRecordMime() {
+    if (!window.MediaRecorder) return null;
+    const types = [
+      "video/mp4;codecs=avc1.42E01E,mp4a.40.2",
+      "video/mp4",
+      "video/webm;codecs=vp8,opus",
+      "video/webm;codecs=vp9,opus",
+      "video/webm"
+    ];
+    for (const type of types) {
+      if (!MediaRecorder.isTypeSupported || MediaRecorder.isTypeSupported(type)) return type;
+    }
+    return "";
+  }
+
+  function renderExtension(mime) {
+    return mime.includes("mp4") ? "mp4" : "webm";
+  }
+
+  function releaseRecordUrl() {
+    if (recordUrl) {
+      URL.revokeObjectURL(recordUrl);
+      recordUrl = null;
+    }
+  }
+
+  async function addAudioToStream(stream) {
+    const el = previewAudioElement();
+    if (!el) {
+      logRender("no audio source attached; rendering video only", "warn");
+      return false;
+    }
+    try {
+      const capture = el.captureStream || el.mozCaptureStream;
+      if (capture) {
+        const mediaStream = capture.call(el);
+        const tracks = mediaStream.getAudioTracks();
+        if (tracks.length) {
+          tracks.forEach((track) => stream.addTrack(track));
+          logRender(`audio track captured from ${source.kind} media`, "ok");
+          return true;
+        }
+      }
+    } catch (err) {
+      logRender(`media audio capture failed: ${err.message}`, "warn");
+    }
+    try {
+      if (!audioContext) audioContext = new (window.AudioContext || window.webkitAudioContext)();
+      await audioContext.resume();
+      let destination = audioDestinations.get(el);
+      if (!destination) {
+        const sourceNode = audioContext.createMediaElementSource(el);
+        destination = audioContext.createMediaStreamDestination();
+        sourceNode.connect(destination);
+        sourceNode.connect(audioContext.destination);
+        audioDestinations.set(el, destination);
+        logRender("audio routed through WebAudio capture", "ok");
+      }
+      destination.stream.getAudioTracks().forEach((track) => stream.addTrack(track));
+      return true;
+    } catch (err) {
+      logRender(`audio unavailable: ${err.message}`, "warn");
+      return false;
+    }
+  }
+
+  function finalizeRender() {
+    if (mediaRecorder) mediaRecorder = null;
+    const blob = new Blob(recordChunks, { type: recordMime || "video/webm" });
+    recordChunks = [];
+    if (!blob.size) {
+      setRenderStatus("failed");
+      logRender("render finished with no data", "err");
+      labRender.disabled = false;
+      labStopRender.hidden = true;
+      return;
+    }
+    releaseRecordUrl();
+    recordUrl = URL.createObjectURL(blob);
+    const ext = renderExtension(recordMime);
+    if (labDownloadVideo) {
+      labDownloadVideo.href = recordUrl;
+      labDownloadVideo.download = `tved-preview.${ext}`;
+      labDownloadVideo.textContent = `Download .${ext}`;
+      labDownloadVideo.hidden = false;
+    }
+    setRenderStatus("done");
+    setRenderProgress(100);
+    logRender(`render complete: ${(blob.size / 1024 / 1024).toFixed(2)} MB .${ext}`, "ok");
+    if (state.project?.length) {
+      state.time = Math.max(0, state.project.length - 1 / (state.project.fps || 30));
+      state.lastDrawnTime = -1;
+      state.dirty = true;
+    }
+    labRender.disabled = false;
+    labStopRender.hidden = true;
+  }
+
+  function finishRender(cancelled = false) {
+    if (!state.rendering) return;
+    state.rendering = false;
+    recordCancelled = cancelled;
+    state.playing = false;
+    state.dirty = true;
+    syncPreviewAudio(state.time);
+    updateLabTransport();
+    setRenderStatus(cancelled ? "stopped" : "finishing");
+    logRender(cancelled ? "render stopped by user; finalizing partial file" : "finalizing encoder", "warn");
+    labRender.disabled = false;
+    labStopRender.hidden = true;
+    if (mediaRecorder && mediaRecorder.state !== "inactive") {
+      window.setTimeout(() => {
+        try { if (mediaRecorder && mediaRecorder.state !== "inactive") mediaRecorder.stop(); } catch (err) {
+          logRender(`encoder stop failed: ${err.message}`, "err");
+        }
+      }, cancelled ? 0 : 140);
+    }
+  }
+
+  async function startRender() {
+    if (state.rendering) return;
+    if (!state.project) {
+      logRender("no project loaded", "err");
+      return;
+    }
+    if (!window.MediaRecorder) {
+      setRenderStatus("unsupported");
+      logRender("MediaRecorder is not available in this browser", "err");
+      return;
+    }
+    const mime = pickRecordMime();
+    if (mime === null) {
+      setRenderStatus("unsupported");
+      logRender("this browser cannot record video from a canvas", "err");
+      return;
+    }
+    // Prime audio while the click is still a user gesture (important in Firefox).
+    try {
+      if (!audioContext) audioContext = new (window.AudioContext || window.webkitAudioContext)();
+      await audioContext.resume();
+    } catch { /* optional */ }
+    releaseRecordUrl();
+    if (labDownloadVideo) labDownloadVideo.hidden = true;
+    recordChunks = [];
+    recordMime = mime;
+    recordCancelled = false;
+    renderLogEl.textContent = "";
+    setRenderProgress(0);
+    setRenderStatus("starting");
+    logRender(`requested ${labCanvas.width}x${labCanvas.height} @ ${state.project.fps} fps`);
+    state.playing = false;
+    state.time = 0;
+    state.lastDrawnTime = -1;
+    state.dirty = true;
+    seekPreviewAudio(0);
+    syncPreviewAudio(0);
+    drawFrame(0);
+    updateLabTransport();
+
+    let stream = null;
+    try {
+      const capture = labCanvas.captureStream || labCanvas.mozCaptureStream;
+      stream = capture ? capture.call(labCanvas, state.project.fps) : null;
+    } catch (err) {
+      logRender(`canvas capture failed: ${err.message}`, "err");
+    }
+    if (!stream) {
+      setRenderStatus("failed");
+      logRender("canvas captureStream is not available", "err");
+      return;
+    }
+    const hasAudio = await addAudioToStream(stream);
+    const fps = state.project.fps || 30;
+    const bitrate = Math.min(8000000, Math.max(2500000, Math.round(labCanvas.width * labCanvas.height * fps * 0.35)));
+    const options = {
+      mimeType: mime || undefined,
+      videoBitsPerSecond: bitrate,
+      audioBitsPerSecond: 128000
+    };
+    try {
+      mediaRecorder = new MediaRecorder(stream, options);
+    } catch (err) {
+      try {
+        mediaRecorder = new MediaRecorder(stream);
+        logRender("using browser default encoder options", "warn");
+      } catch (err2) {
+        setRenderStatus("failed");
+        logRender(`MediaRecorder failed: ${err2.message}`, "err");
+        return;
+      }
+    }
+    mediaRecorder.ondataavailable = (event) => {
+      if (event.data && event.data.size) recordChunks.push(event.data);
+    };
+    mediaRecorder.onerror = (event) => {
+      logRender(`encoder error: ${event.error?.message || "unknown"}`, "err");
+    };
+    mediaRecorder.onstop = finalizeRender;
+
+    state.rendering = true;
+    state.playing = true;
+    state.lastTs = 0;
+    state.lastDrawnTime = -1;
+    state.lastRenderLog = 0;
+    state.dirty = true;
+    labRender.disabled = true;
+    labStopRender.hidden = false;
+    mediaRecorder.start(250);
+    setRenderStatus("rendering");
+    logRender(`encoding ${mime || "browser default"}${hasAudio ? " + audio" : ""} at ${bitrate / 1000000} Mbps`, "ok");
+    logRender("keep this tab visible while the browser records", "warn");
+    syncPreviewAudio(0);
+  }
+
   function labLoop(ts) {
     if (!state.project) {
       requestAnimationFrame(labLoop);
@@ -1255,13 +1508,34 @@ audio 1 0 8 demo vol=0.8`
     if (state.playing) {
       state.time += dt;
       if (state.time >= state.project.length) {
-        state.time = 0;
-        seekPreviewAudio(0);
+        if (state.rendering) {
+          state.time = state.project.length;
+          state.playing = false;
+          state.dirty = true;
+          setRenderProgress(100);
+          setRenderStatus("finishing");
+          logRender("timeline end reached; finalizing video", "ok");
+          window.setTimeout(() => finishRender(false), 140);
+        } else {
+          state.time = 0;
+          seekPreviewAudio(0);
+        }
       }
-      state.dirty = true;
+      if (state.rendering) {
+        const pct = clamp(state.time / state.project.length, 0, 1) * 100;
+        setRenderProgress(pct);
+        const now = performance.now();
+        if (now - state.lastRenderLog > 1000) {
+          logRender(`encoding ${pct.toFixed(0)}% (${fmtTime(state.time, 1)} / ${fmtTime(state.project.length, 1)})`);
+          state.lastRenderLog = now;
+        }
+      }
     }
-    if (state.dirty) {
+    const fps = state.project.fps || 30;
+    const frameDue = state.lastDrawnTime < 0 || state.time - state.lastDrawnTime >= (1 / fps) * 0.85;
+    if (state.dirty || (state.playing && frameDue)) {
       drawFrame(state.time);
+      state.lastDrawnTime = state.time;
       updateLabTransport();
       state.dirty = false;
     }
@@ -1328,15 +1602,18 @@ audio 1 0 8 demo vol=0.8`
     }
     updateVolumeUI();
     state.time = 0;
+    state.lastDrawnTime = -1;
     state.dirty = true;
   }
 
   function loadMediaFile(file) {
     if (!file) return;
+    if (state.rendering) { logRender("stop the render before loading new media", "warn"); return; }
     const type = file.type || "";
     state.time = 0;
     state.playing = false;
     state.lastTs = 0;
+    state.lastDrawnTime = -1;
     state.dirty = true;
     updateLabTransport();
 
@@ -1433,6 +1710,7 @@ audio 1 0 8 demo vol=0.8`
   }
 
   function applyPreset(name) {
+    if (state.rendering) return;
     const text = PRESETS[name];
     if (!text || !labSource) return;
     labSource.value = text;
@@ -1440,6 +1718,7 @@ audio 1 0 8 demo vol=0.8`
     updateLineNumbers();
     setProjectFromText(text, { resetTime: true });
     state.time = 0;
+    state.lastDrawnTime = -1;
     state.dirty = true;
   }
 
@@ -1477,6 +1756,7 @@ audio 1 0 8 demo vol=0.8`
   });
 
   labPlay?.addEventListener("click", () => {
+    if (state.rendering) return;
     state.playing = !state.playing;
     state.lastTs = 0;
     state.dirty = true;
@@ -1484,8 +1764,9 @@ audio 1 0 8 demo vol=0.8`
   });
 
   labRange?.addEventListener("input", () => {
-    if (!state.project) return;
+    if (!state.project || state.rendering) return;
     state.time = clamp(Number(labRange.value), 0, state.project.length);
+    state.lastDrawnTime = -1;
     state.dirty = true;
     seekPreviewAudio(state.time);
     syncPreviewAudio(state.time);
@@ -1506,9 +1787,19 @@ audio 1 0 8 demo vol=0.8`
     syncPreviewAudio(state.time);
   });
 
+  labRender?.addEventListener("click", startRender);
+  labStopRender?.addEventListener("click", () => finishRender(true));
+  $("#lab-log-copy")?.addEventListener("click", (event) => writeClipboard(renderLogEl?.textContent || "", event.currentTarget));
+  $("#lab-log-clear")?.addEventListener("click", () => {
+    if (renderLogEl) renderLogEl.textContent = "";
+    setRenderStatus("ready");
+    setRenderProgress(0);
+  });
+
   $("#lab-upload")?.addEventListener("click", () => $("#lab-file")?.click());
   $("#lab-file")?.addEventListener("change", (event) => loadMediaFile(event.target.files?.[0]));
   $("#lab-source-reset")?.addEventListener("click", () => {
+    if (state.rendering) return;
     loadDemoMedia();
     state.time = 0;
     state.dirty = true;
