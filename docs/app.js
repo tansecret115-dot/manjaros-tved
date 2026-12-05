@@ -1199,6 +1199,276 @@ audio 1 0 8 demo vol=0.8`
     });
   }
 
+  function applyConvolution(canvas, kernel, divisor = 1, bias = 0) {
+    const w = canvas.width, h = canvas.height;
+    const src = getPixels(canvas).data;
+    const out = makeCanvas(w, h);
+    const octx = out.getContext("2d");
+    const img = octx.createImageData(w, h);
+    const dst = img.data;
+    const div = Math.abs(divisor) > 1e-9 ? divisor : 1;
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        for (let c = 0; c < 3; c++) {
+          let sum = 0;
+          for (let ky = -1; ky <= 1; ky++) {
+            for (let kx = -1; kx <= 1; kx++) {
+              const px = clamp(x + kx, 0, w - 1), py = clamp(y + ky, 0, h - 1);
+              sum += src[(py * w + px) * 4 + c] * kernel[(ky + 1) * 3 + (kx + 1)];
+            }
+          }
+          dst[(y * w + x) * 4 + c] = clamp(sum / div + bias, 0, 255);
+        }
+        const di = (y * w + x) * 4;
+        dst[di + 3] = src[di + 3];
+      }
+    }
+    octx.putImageData(img, 0, 0);
+    return out;
+  }
+
+  function applyConv(canvas, fx) {
+    const p = fx.params;
+    if (p.length < 9) return canvas;
+    return applyConvolution(canvas, p.slice(0, 9), p[9] || 1, (p[10] || 0) * 255);
+  }
+
+  function applyUnsharp(canvas, fx) {
+    const amount = clamp(fx.params[0] ?? 1, -2, 4);
+    const k = [0, -amount, 0, -amount, 1 + 4 * amount, -amount, 0, -amount, 0];
+    return applyConvolution(canvas, k);
+  }
+
+  function applyThreshold(canvas, fx) {
+    const t = clamp(fx.params[0] ?? 0.5, 0, 1) * 255;
+    return pixelMap(canvas, (data) => {
+      for (let i = 0; i < data.length; i += 4) {
+        const v = (0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2]) >= t ? 255 : 0;
+        data[i] = data[i + 1] = data[i + 2] = v;
+      }
+    });
+  }
+
+  function curveLut(count, p, start) {
+    const lut = new Uint8ClampedArray(256);
+    const pts = [];
+    let at = start;
+    for (let i = 0; i < count; i++) {
+      const x = clamp(p[at] ?? 0, 0, 1);
+      const y = clamp(p[at + 1] ?? 0, 0, 1);
+      pts.push([x, y]);
+      at += 6;
+    }
+    pts.sort((a, b) => a[0] - b[0]);
+    for (let i = 0; i < 256; i++) {
+      const x = i / 255;
+      let y = x;
+      if (pts.length === 1) y = pts[0][1];
+      else if (pts.length > 1) {
+        if (x <= pts[0][0]) y = pts[0][1];
+        else if (x >= pts[pts.length - 1][0]) y = pts[pts.length - 1][1];
+        else {
+          for (let k = 0; k + 1 < pts.length; k++) {
+            if (x >= pts[k][0] && x <= pts[k + 1][0]) {
+              const t = (x - pts[k][0]) / Math.max(1e-9, pts[k + 1][0] - pts[k][0]);
+              y = pts[k][1] + (pts[k + 1][1] - pts[k][1]) * t;
+              break;
+            }
+          }
+        }
+      }
+      lut[i] = clamp(y * 255, 0, 255);
+    }
+    return lut;
+  }
+
+  function applyCurves(canvas, fx) {
+    const p = fx.params;
+    if (p.length < 5) return canvas;
+    const counts = p.slice(0, 4).map((v) => clamp(Math.round(v), 0, 16));
+    const sum = counts.reduce((a, b) => a + b, 0);
+    let start = 5;
+    if (p.length < 5 + sum * 6) start = 4;
+    if (p.length < start + sum * 6) return canvas;
+    const luts = counts.map((n, i) => curveLut(n, p, start + counts.slice(0, i).reduce((a, b) => a + b, 0) * 6));
+    return pixelMap(canvas, (data) => {
+      for (let i = 0; i < data.length; i += 4) {
+        data[i] = luts[0][data[i]];
+        data[i + 1] = luts[1][data[i + 1]];
+        data[i + 2] = luts[2][data[i + 2]];
+        if (counts[3] > 0) {
+          data[i] = luts[3][data[i]];
+          data[i + 1] = luts[3][data[i + 1]];
+          data[i + 2] = luts[3][data[i + 2]];
+        }
+      }
+    });
+  }
+
+  function applyCookie(canvas, fx) {
+    const p = fx.params;
+    if (p.length < 9) return canvas;
+    const shape = Math.round(p[0] ?? 0);
+    const size = clamp(p[2] ?? 0.5, 0.01, 2);
+    const feather = clamp(p[3] ?? 0, 0, 1);
+    const cx = clamp(p[7] ?? 0.5, 0, 1) * canvas.width;
+    const cy = (1 - clamp(p[8] ?? 0.5, 0, 1)) * canvas.height;
+    const rx = size * canvas.width * 0.5, ry = size * canvas.height * 0.5;
+    const mask = makeCanvas(canvas.width, canvas.height);
+    const mctx = mask.getContext("2d");
+    mctx.fillStyle = "#fff";
+    const sigma = feather * Math.min(canvas.width, canvas.height) * 0.12;
+    if (sigma > 0.2) mctx.filter = `blur(${sigma}px)`;
+    mctx.beginPath();
+    if (shape === 3) mctx.rect(cx - rx, cy - ry, rx * 2, ry * 2);
+    else if (shape === 4) {
+      mctx.moveTo(cx, cy - ry); mctx.lineTo(cx + rx, cy); mctx.lineTo(cx, cy + ry); mctx.lineTo(cx - rx, cy); mctx.closePath();
+    } else if (shape === 5) {
+      const r = Math.min(rx, ry); mctx.rect(cx - r, cy - r, r * 2, r * 2);
+    } else if (shape === 6) {
+      mctx.moveTo(cx, cy - ry); mctx.lineTo(cx + rx, cy + ry); mctx.lineTo(cx - rx, cy + ry); mctx.closePath();
+    } else {
+      mctx.ellipse(cx, cy, shape === 2 ? rx * 0.65 : rx, shape === 2 ? ry : ry * 0.65, 0, 0, Math.PI * 2);
+    }
+    mctx.fill();
+    const out = makeCanvas(canvas.width, canvas.height);
+    const octx = out.getContext("2d");
+    octx.drawImage(canvas, 0, 0);
+    octx.globalCompositeOperation = "destination-in";
+    octx.drawImage(mask, 0, 0);
+    return out;
+  }
+
+  function applyBump(canvas, fx) {
+    const p = fx.params;
+    const amount = clamp(p[1] ?? 0.5, 0, 2);
+    const ambience = clamp(p[3] ?? 0.1, 0, 1);
+    const height = clamp(p[5] ?? 0.5, -2, 2);
+    const lx = (p[8] ?? -1) || -1, ly = (p[9] ?? -1) || -1;
+    const w = canvas.width, h = canvas.height;
+    const src = getPixels(canvas).data;
+    const out = makeCanvas(w, h);
+    const octx = out.getContext("2d");
+    const img = octx.createImageData(w, h);
+    const dst = img.data;
+    const lum = (x, y) => {
+      const xx = clamp(x, 0, w - 1), yy = clamp(y, 0, h - 1), i = (yy * w + xx) * 4;
+      return (0.299 * src[i] + 0.587 * src[i + 1] + 0.114 * src[i + 2]) / 255;
+    };
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const dx = lum(x + 1, y) - lum(x - 1, y);
+        const dy = lum(x, y + 1) - lum(x, y - 1);
+        const sh = clamp(ambience + amount * height * (dx * lx + dy * ly) * 1.8, 0, 2);
+        const i = (y * w + x) * 4;
+        dst[i] = clamp(src[i] * sh, 0, 255);
+        dst[i + 1] = clamp(src[i + 1] * sh, 0, 255);
+        dst[i + 2] = clamp(src[i + 2] * sh, 0, 255);
+        dst[i + 3] = src[i + 3];
+      }
+    }
+    octx.putImageData(img, 0, 0);
+    return out;
+  }
+
+  function applyFlare(canvas, fx) {
+    const p = fx.params;
+    const color = [clamp(p[0] ?? 1, 0, 1) * 255, clamp(p[1] ?? 1, 0, 1) * 255, clamp(p[2] ?? 1, 0, 1) * 255];
+    const cx = clamp(p[3] ?? 0.5, 0, 1) * canvas.width;
+    const cy = (1 - clamp(p[4] ?? 0.5, -2, 2)) * canvas.height;
+    const radius = clamp(p[9] ?? 0.5, 0.02, 2) * Math.min(canvas.width, canvas.height) * 0.7;
+    const strength = clamp(p[7] ?? 0.5, 0, 1);
+    const out = makeCanvas(canvas.width, canvas.height);
+    const ctx = out.getContext("2d");
+    ctx.drawImage(canvas, 0, 0);
+    const g = ctx.createRadialGradient(cx, cy, 0, cx, cy, radius * 2.5);
+    g.addColorStop(0, `rgba(${color[0]},${color[1]},${color[2]},${strength})`);
+    g.addColorStop(0.15, `rgba(${color[0]},${color[1]},${color[2]},${strength * 0.4})`);
+    g.addColorStop(1, "rgba(0,0,0,0)");
+    ctx.globalCompositeOperation = "screen";
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    return out;
+  }
+
+  function applyLightRays(canvas, fx) {
+    const p = fx.params;
+    const cx = clamp(p[0] ?? 0.5, 0, 1) * canvas.width;
+    const cy = (1 - clamp(p[1] ?? 0.5, 0, 1)) * canvas.height;
+    const strength = clamp(p[6] ?? 0.5, 0, 1);
+    if (strength <= 0) return canvas;
+    const out = makeCanvas(canvas.width, canvas.height);
+    const ctx = out.getContext("2d");
+    ctx.drawImage(canvas, 0, 0);
+    const rad = Math.hypot(canvas.width, canvas.height) * 0.7;
+    const g = ctx.createRadialGradient(cx, cy, 0, cx, cy, rad);
+    g.addColorStop(0, `rgba(${clamp(p[2]??1,0,1)*255},${clamp(p[3]??1,0,1)*255},${clamp(p[4]??1,0,1)*255},${strength * 0.8})`);
+    g.addColorStop(1, "rgba(0,0,0,0)");
+    ctx.globalCompositeOperation = "screen";
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    return out;
+  }
+
+  function applyRadialBlur(canvas, fx) {
+    const amount = clamp(fx.params[0] ?? 0.1, 0, 1);
+    if (amount <= 0.001) return canvas;
+    const p = fx.params;
+    const cx = (p[1] ?? 0.5) * canvas.width, cy = (p[2] ?? 0.5) * canvas.height;
+    const w = canvas.width, h = canvas.height;
+    const src = getPixels(canvas).data;
+    const out = makeCanvas(w, h);
+    const octx = out.getContext("2d");
+    const img = octx.createImageData(w, h);
+    const dst = img.data;
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        let r = 0, g = 0, b = 0, a = 0;
+        for (let k = -8; k <= 8; k++) {
+          const f = 1 + k * amount * 0.12;
+          const sx = clamp(Math.round(cx + (x - cx) * f), 0, w - 1);
+          const sy = clamp(Math.round(cy + (y - cy) * f), 0, h - 1);
+          const si = (sy * w + sx) * 4;
+          r += src[si]; g += src[si + 1]; b += src[si + 2]; a += src[si + 3];
+        }
+        const di = (y * w + x) * 4;
+        dst[di] = r / 17; dst[di + 1] = g / 17; dst[di + 2] = b / 17; dst[di + 3] = a / 17;
+      }
+    }
+    octx.putImageData(img, 0, 0);
+    return out;
+  }
+
+  function applyLab(canvas, fx) {
+    const p = fx.params;
+    const light = p[0] ?? 1, a = p[1] ?? 0, b = p[2] ?? 0;
+    const invert = (p[3] ?? 0) !== 0, desat = (p[4] ?? 0) !== 0;
+    return pixelMap(canvas, (data) => {
+      for (let i = 0; i < data.length; i += 4) {
+        if (invert) { data[i] = 255 - data[i]; data[i + 1] = 255 - data[i + 1]; data[i + 2] = 255 - data[i + 2]; }
+        const y = 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
+        let r = (desat ? y : data[i]) * light + a * 80;
+        let g = (desat ? y : data[i + 1]) * light;
+        let bb = (desat ? y : data[i + 2]) * light + b * 80;
+        data[i] = clamp(r, 0, 255); data[i + 1] = clamp(g, 0, 255); data[i + 2] = clamp(bb, 0, 255);
+      }
+    });
+  }
+
+  function applySwirlDeg(canvas, fx) {
+    const deg = fx.params[0] ?? 0;
+    const scale = Math.max(Math.abs(fx.params[1] ?? 1), 0.01);
+    const cx = 0.5, cy = 0.5, sx = 0.5 * scale, sy = 0.5 * scale;
+    return warpPixels(canvas, (u, v) => {
+      const dx = (u - cx) / sx, dy = (v - cy) / sy;
+      const rr = Math.sqrt(dx * dx + dy * dy);
+      const ff = clamp(1 - rr, 0, 1);
+      const th = -deg * Math.PI / 180 * ff * ff;
+      const cs = Math.cos(th), sn = Math.sin(th);
+      return { su: cx + (cs * dx - sn * dy) * sx, sv: cy + (sn * dx + cs * dy) * sy };
+    });
+  }
+
   function applyShadow3d(canvas, fx) {
     const w = canvas.width, h = canvas.height;
     const scale = clamp(fx.params[0] ?? 0.86, 0.4, 0.98);
@@ -1252,11 +1522,24 @@ audio 1 0 8 demo vol=0.8`
       case "3dshadow": case "shadow3d": case "roomshadow": return applyShadow3d(canvas, fx);
       case "linearblur": case "linearblur8": return applyLinearBlur(canvas, fx);
       case "vswirl": case "swirl": return applySwirl(canvas, fx);
+      case "swirl2": return applySwirlDeg(canvas, fx);
       case "vpinch": case "pinch": case "spherize": return applyPinch(canvas, fx);
       case "vwave": case "wave": return applyWave(canvas, fx);
       case "deform": return applyDeform(canvas, fx);
       case "gradient": case "gradmap": return applyGradient(canvas, fx);
       case "matrix": case "colorcorrector": return applyMatrix(canvas, fx);
+      case "conv": return applyConv(canvas, fx);
+      case "unsharp": return applyUnsharp(canvas, fx);
+      case "threshold": return applyThreshold(canvas, fx);
+      case "curves": case "colorcurves": return applyCurves(canvas, fx);
+      case "cookie": case "cookiecutter": return applyCookie(canvas, fx);
+      case "bumpmap": return applyBump(canvas, fx);
+      case "lensflare": case "flare": return applyFlare(canvas, fx);
+      case "lightrays": return applyLightRays(canvas, fx);
+      case "radialblur": return applyRadialBlur(canvas, fx);
+      case "lab": case "labadjust": return applyLab(canvas, fx);
+      case "badsync": case "tvlook": return applyTV(canvas, fx, time);
+      case "shake": return applyWiggle(canvas, { params: [clamp((fx.params[0] ?? 12) * 2, 0, 100), fx.params[1] ?? 9, 0.6] }, time);
       default: return canvas;
     }
   }
