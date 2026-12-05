@@ -14,8 +14,8 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Space+Grotesk:wght@400;500;600;700&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="styles.css?v=20261205c">
-  <script defer src="app.js?v=20261205c"></script>
+  <link rel="stylesheet" href="styles.css?v=20261205d">
+  <script defer src="app.js?v=20261205d"></script>
 </head>
 <body>
   <a class="skip-link" href="#main">Skip to content</a>
@@ -449,14 +449,23 @@
         <div class="docs-grid">
           <div class="docs-panel" data-reveal>
             <div class="docs-tabs" role="tablist" aria-label="Usage examples">
-              <button class="docs-tab is-active" type="button" data-tab="build" role="tab" aria-selected="true">Build</button>
+              <button class="docs-tab is-active" type="button" data-tab="install" role="tab" aria-selected="true">Install</button>
+              <button class="docs-tab" type="button" data-tab="build" role="tab" aria-selected="false">Build</button>
               <button class="docs-tab" type="button" data-tab="import" role="tab" aria-selected="false">Import</button>
               <button class="docs-tab" type="button" data-tab="render" role="tab" aria-selected="false">Render</button>
               <button class="docs-tab" type="button" data-tab="edit" role="tab" aria-selected="false">Edit</button>
             </div>
             <div class="docs-code-wrap">
               <button class="copy-btn" type="button" data-copy-active>copy</button>
-              <pre class="docs-code is-active" data-panel="build"><code><span class="c-comment"># one file, one command</span>
+              <pre class="docs-code is-active" data-panel="install"><code><span class="c-comment"># install for your user: ~/.local/bin</span>
+<span class="c-prompt">$</span> curl -fsSL https://tansecret115-dot.github.io/manjaros-tved/install.sh | bash
+
+<span class="c-comment"># system-wide install: /usr/local/bin</span>
+<span class="c-prompt">$</span> curl -fsSL https://tansecret115-dot.github.io/manjaros-tved/install.sh | bash -s -- --system
+
+<span class="c-comment"># update whenever you want</span>
+<span class="c-prompt">$</span> tved-update</code></pre>
+              <pre class="docs-code" data-panel="build"><code><span class="c-comment"># one file, one command</span>
 <span class="c-prompt">$</span> cc -O2 -Wall -Wextra -o tved tved.c -lm
 
 <span class="c-comment"># check the effect list</span>
@@ -506,6 +515,14 @@
             <p class="section-kicker">Take the whole editor</p>
             <h2>It’s one file.<br>You can just have it.</h2>
             <p>Download the current <code>tved.c</code>, compile it with your system compiler, and point it at a project. The website is just the tour; the binary is the tool.</p>
+            <div class="install-command">
+              <div class="install-command-label"><span>One-line install</span><span>~/.local/bin</span></div>
+              <div class="install-command-row">
+                <code id="install-command">curl -fsSL https://tansecret115-dot.github.io/manjaros-tved/install.sh | bash</code>
+                <button class="copy-btn" type="button" data-copy-text="curl -fsSL https://tansecret115-dot.github.io/manjaros-tved/install.sh | bash">copy</button>
+              </div>
+            </div>
+            <p class="install-note">Use <code>--system</code> to install into <code>/usr/local/bin</code>. Scripts: <a href="install.sh" download>install.sh</a> · <a href="tved-update.sh" download>tved-update.sh</a> · update later with <code>tved-update</code>.</p>
             <div class="download-actions">
               <a class="btn btn-primary btn-large" href="tved.c" download>Download tved.c</a>
               <a class="btn btn-ghost btn-large" href="https://github.com/tansecret115-dot/manjaros-tved" target="_blank" rel="noreferrer">View on GitHub ↗</a>
@@ -522,11 +539,11 @@
               <span class="terminal-title">shell</span>
             </div>
             <div class="download-terminal-body">
-              <div><span class="prompt">$</span> curl -O …/tved.c</div>
-              <div><span class="prompt">$</span> cc -O2 -o tved tved.c -lm</div>
-              <div><span class="prompt">$</span> ./tved new demo.tved</div>
-              <div><span class="prompt">$</span> ./tved render demo.tved -o demo.mp4</div>
-              <div class="terminal-ok">✓ ready</div>
+              <div><span class="prompt">$</span> curl -fsSL …/install.sh | bash</div>
+              <div><span class="prompt">$</span> tved new demo.tved</div>
+              <div><span class="prompt">$</span> tved render demo.tved -o demo.mp4</div>
+              <div><span class="prompt">$</span> tved-update</div>
+              <div class="terminal-ok">✓ installed</div>
             </div>
           </div>
         </div>

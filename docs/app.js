@@ -89,6 +89,9 @@
     const panel = $(".docs-code.is-active");
     writeClipboard(panel?.textContent.trim() || "", event.currentTarget);
   });
+  $$("[data-copy-text]").forEach((button) => {
+    button.addEventListener("click", () => writeClipboard(button.dataset.copyText || "", button));
+  });
 
   /* ---------------------------------------------------------------- comparison */
   const cmpSource = $("#cmp-source");

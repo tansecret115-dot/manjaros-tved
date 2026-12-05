@@ -45,6 +45,22 @@ It also includes a VEGAS-style TUI with a live preview, timeline, clip trimming,
 cc -O2 -Wall -Wextra -o tved tved.c -lm
 ```
 
+## Install
+
+```sh
+# install for your user (~/.local/bin)
+curl -fsSL https://tansecret115-dot.github.io/manjaros-tved/install.sh | bash
+
+# or install system-wide (/usr/local/bin)
+curl -fsSL https://tansecret115-dot.github.io/manjaros-tved/install.sh | bash -s -- --system
+```
+
+The installer also adds `tved-update`, which downloads the latest source and recompiles it in place:
+
+```sh
+tved-update
+```
+
 ## Quick start
 
 ```sh
