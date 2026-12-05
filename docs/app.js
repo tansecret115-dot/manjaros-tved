@@ -317,6 +317,12 @@ audio 1 0 8 demo vol=0.8`
     previewH: 315
   };
 
+  const mediaPool = document.createElement("div");
+  mediaPool.id = "lab-media-pool";
+  mediaPool.className = "media-pool";
+  mediaPool.setAttribute("aria-hidden", "true");
+  document.body.appendChild(mediaPool);
+
   const scratch = document.createElement("canvas");
   const scratchCtx = scratch.getContext("2d", { willReadFrequently: true });
 
@@ -1170,12 +1176,14 @@ audio 1 0 8 demo vol=0.8`
       source.video.pause();
       source.video.removeAttribute("src");
       source.video.load();
+      source.video.remove();
       source.video = null;
     }
     if (source.audio) {
       source.audio.pause();
       source.audio.removeAttribute("src");
       source.audio.load();
+      source.audio.remove();
       source.audio = null;
     }
     if (source.avUrl) {
@@ -1263,9 +1271,10 @@ audio 1 0 8 demo vol=0.8`
     if (type.startsWith("video/")) {
       const video = document.createElement("video");
       video.src = source.avUrl;
-      video.loop = true;
+      video.loop = false;
       video.playsInline = true;
       video.preload = "auto";
+      mediaPool.appendChild(video);
       video.volume = state.muted ? 0 : state.volume;
       video.muted = state.muted;
       video.addEventListener("loadeddata", () => {
@@ -1285,11 +1294,16 @@ audio 1 0 8 demo vol=0.8`
         stageAudioBadge();
         state.dirty = true;
       });
+      video.addEventListener("ended", () => {
+        if (!state.playing) return;
+        try { video.currentTime = 0; video.play().catch(() => {}); } catch { /* ignore */ }
+      });
     } else {
       const audio = new Audio();
       audio.src = source.avUrl;
-      audio.loop = true;
+      audio.loop = false;
       audio.preload = "auto";
+      mediaPool.appendChild(audio);
       audio.volume = state.muted ? 0 : state.volume;
       audio.muted = state.muted;
       audio.addEventListener("loadeddata", () => {
@@ -1308,6 +1322,10 @@ audio 1 0 8 demo vol=0.8`
         source.audioAvailable = false;
         stageAudioBadge();
         state.dirty = true;
+      });
+      audio.addEventListener("ended", () => {
+        if (!state.playing) return;
+        try { audio.currentTime = 0; audio.play().catch(() => {}); } catch { /* ignore */ }
       });
     }
     updateLabTransport();
@@ -1423,8 +1441,9 @@ audio 1 0 8 demo vol=0.8`
 
   if (labSource) {
     const demoAudio = new Audio("assets/demo-audio.m4a");
-    demoAudio.loop = true;
+    demoAudio.loop = false;
     demoAudio.preload = "auto";
+    mediaPool.appendChild(demoAudio);
     demoAudio.volume = state.muted ? 0 : state.volume;
     demoAudio.muted = state.muted;
     demoAudio.addEventListener("loadeddata", () => {
@@ -1440,6 +1459,10 @@ audio 1 0 8 demo vol=0.8`
         stageAudioBadge();
       }
     }, { once: true });
+    demoAudio.addEventListener("ended", () => {
+      if (!state.playing || source.kind !== "demo") return;
+      try { demoAudio.currentTime = 0; demoAudio.play().catch(() => {}); } catch { /* ignore */ }
+    });
     source.demoAudio = demoAudio;
     source.audioAvailable = true;
     labSource.value = PRESETS.newblue;
