@@ -207,7 +207,8 @@ length 8
 media demo assets/demo-source.jpg
 
 color 1 0 8 #07080b
-video 2 0 8 demo x=0 y=0 w=640 h=360 fx="fisheye:0.48,0.5,0.5" fx="duochrome:0.95,0.4,0.08,0.08,0.28,0.95,1" fx="aeghost:0.55,0.018,1,0.5,0.2"`,
+video 2 0 8 demo x=0 y=0 w=640 h=360 fx="fisheye:0.48,0.5,0.5" fx="duochrome:0.95,0.4,0.08,0.08,0.28,0.95,1" fx="aeghost:0.55,0.018,1,0.5,0.2"
+audio 1 0 8 demo vol=0.8 fadein=0.2 fadeout=0.2`,
     clean: `# clean pass-through
 size 640x360
 fps 30
@@ -216,7 +217,8 @@ length 8
 media demo assets/demo-source.jpg
 
 color 1 0 8 #07080b
-video 2 0 8 demo x=0 y=0 w=640 h=360`,
+video 2 0 8 demo x=0 y=0 w=640 h=360
+audio 1 0 8 demo vol=0.8 fadein=0.2 fadeout=0.2`,
     film: `# film grade
 size 640x360
 fps 30
@@ -225,7 +227,8 @@ length 8
 media demo assets/demo-source.jpg
 
 color 1 0 8 #07080b
-video 2 0 8 demo x=0 y=0 w=640 h=360 fx="levels:0,0.02,0.98,0.01,1,1.12" fx="film:2" fx="vignette:0.5,0.85,0.6,0.5,0.5"`,
+video 2 0 8 demo x=0 y=0 w=640 h=360 fx="levels:0,0.02,0.98,0.01,1,1.12" fx="film:2" fx="vignette:0.5,0.85,0.6,0.5,0.5"
+audio 1 0 8 demo vol=0.8 fadein=0.2 fadeout=0.2`,
     pixel: `# pixel / duotone rack
 size 640x360
 fps 30
@@ -234,7 +237,8 @@ length 8
 media demo assets/demo-source.jpg
 
 color 1 0 8 #07080b
-video 2 0 8 demo x=0 y=0 w=640 h=360 fx="pixelate:7" fx="duochrome:0.95,0.26,0.06,0.06,0.3,0.95,1"`,
+video 2 0 8 demo x=0 y=0 w=640 h=360 fx="pixelate:7" fx="duochrome:0.95,0.26,0.06,0.06,0.3,0.95,1"
+audio 1 0 8 demo vol=0.8 fadein=0.2 fadeout=0.2`,
     scan: `# scan / glow
 size 640x360
 fps 30
@@ -243,7 +247,8 @@ length 8
 media demo assets/demo-source.jpg
 
 color 1 0 8 #07080b
-video 2 0 8 demo x=0 y=0 w=640 h=360 fx="wiggle:34,0.75,0.5" fx="glowpro:0.12,0.65,0,1,0.56,0.2,1" fx="vignette:0.42,1.1,0.6,0.5,0.5"`,
+video 2 0 8 demo x=0 y=0 w=640 h=360 fx="wiggle:34,0.75,0.5" fx="glowpro:0.12,0.65,0,1,0.56,0.2,1" fx="vignette:0.42,1.1,0.6,0.5,0.5"
+audio 1 0 8 demo vol=0.8 fadein=0.2 fadeout=0.2`,
     lines: `# chalk line art
 size 640x360
 fps 30
@@ -252,7 +257,8 @@ length 8
 media demo assets/demo-source.jpg
 
 color 1 0 8 #050506
-video 2 0 8 demo x=0 y=0 w=640 h=360 fx="linedraw:0,1,0.84,0.62,0.7"`
+video 2 0 8 demo x=0 y=0 w=640 h=360 fx="linedraw:0,1,0.84,0.62,0.7"
+audio 1 0 8 demo vol=0.8 fadein=0.2 fadeout=0.2`
   };
 
   const labSource = $("#lab-source");
@@ -274,14 +280,19 @@ video 2 0 8 demo x=0 y=0 w=640 h=360 fx="linedraw:0,1,0.84,0.62,0.7"`
     kind: "demo",
     image: null,
     video: null,
+    audio: null,
     ready: false,
-    objectUrl: null
+    audioAvailable: false,
+    imageUrl: null,
+    avUrl: null
   };
 
   const state = {
     project: null,
     time: 0,
-    playing: true,
+    playing: false,
+    volume: 0.8,
+    muted: false,
     lastTs: 0,
     dirty: true,
     previewW: 560,
@@ -410,7 +421,6 @@ video 2 0 8 demo x=0 y=0 w=640 h=360 fx="linedraw:0,1,0.84,0.62,0.7"`
           }
         }
         // text/image shorthand options that appear without "=" are ignored.
-        if (key === "audio") continue;
         project.clips.push(clip);
       }
     }
@@ -481,6 +491,7 @@ video 2 0 8 demo x=0 y=0 w=640 h=360 fx="linedraw:0,1,0.84,0.62,0.7"`
       updateEditorMeta();
       rebuildTimeline();
       state.dirty = true;
+      syncPreviewAudio(state.time);
       return true;
     } catch (err) {
       if (labStatus) labStatus.textContent = `parse error: ${err.message}`;
@@ -566,15 +577,15 @@ video 2 0 8 demo x=0 y=0 w=640 h=360 fx="linedraw:0,1,0.84,0.62,0.7"`
     const flipH = flip.includes("h");
     const flipV = flip.includes("v");
 
-    if (!source.ready) {
+    const media = source.video || source.image;
+    if (!media) {
       drawProcedural(ctx, time, w, h);
       ctx.restore();
       return;
     }
 
-    const media = source.video || source.image;
-    const iw = source.kind === "video" ? (source.video?.videoWidth || 16) : (source.image?.naturalWidth || 16);
-    const ih = source.kind === "video" ? (source.video?.videoHeight || 9) : (source.image?.naturalHeight || 9);
+    const iw = source.video ? (source.video.videoWidth || 16) : (source.image?.naturalWidth || 16);
+    const ih = source.video ? (source.video.videoHeight || 9) : (source.image?.naturalHeight || 9);
     const cover = Math.max(cw / iw, ch / ih);
     let sw = cw / cover;
     let sh = ch / cover;
@@ -958,6 +969,67 @@ video 2 0 8 demo x=0 y=0 w=640 h=360 fx="linedraw:0,1,0.84,0.62,0.7"`
     return result;
   }
 
+  function audioClipAt(time) {
+    if (!state.project) return null;
+    for (const clip of state.project.clips) {
+      if (clip.type !== "audio") continue;
+      if (time < clip.start - 1e-6 || time >= clip.start + clip.length - 1e-6) continue;
+      let vol = Number.parseFloat(clip.opts.vol ?? 1);
+      if (!Number.isFinite(vol)) vol = 1;
+      const local = time - clip.start;
+      const fin = Number.parseFloat(clip.opts.fadein ?? 0);
+      const fout = Number.parseFloat(clip.opts.fadeout ?? 0);
+      if (Number.isFinite(fin) && fin > 0 && local < fin) vol *= clamp(local / fin, 0, 1);
+      if (Number.isFinite(fout) && fout > 0 && local > clip.length - fout) vol *= clamp((clip.length - local) / fout, 0, 1);
+      return { clip, volume: clamp(vol, 0, 1) };
+    }
+    return null;
+  }
+
+  function stageAudioBadge() {
+    const badge = $("#lab-stage-badge");
+    if (!badge) return;
+    badge.textContent = source.audioAvailable ? "PREVIEW + AUDIO" : "PREVIEW";
+  }
+
+  function updateVolumeUI() {
+    const slider = $("#lab-volume");
+    const button = $("#lab-mute");
+    const wrap = button?.closest(".volume-control");
+    if (slider) slider.value = String(state.volume);
+    if (wrap) wrap.classList.toggle("is-muted", state.muted || state.volume <= 0.001);
+    if (button) {
+      const label = state.muted || state.volume <= 0.001 ? "Unmute preview audio" : "Mute preview audio";
+      button.setAttribute("aria-label", label);
+      button.title = label;
+    }
+  }
+
+  function syncPreviewAudio(time) {
+    const el = source.video || source.audio;
+    if (!el) return;
+    const hasAudioLines = Boolean(state.project?.clips.some((c) => c.type === "audio"));
+    const active = audioClipAt(time);
+    let factor = active ? active.volume : hasAudioLines ? 0 : 1;
+    const target = state.muted ? 0 : clamp(state.volume * factor, 0, 1);
+    if (Math.abs((el.volume ?? 1) - target) > 0.004) el.volume = target;
+    el.muted = target <= 0.002;
+    if (state.playing) {
+      if (el.paused) el.play().catch(() => {});
+    } else if (!el.paused) {
+      el.pause();
+    }
+  }
+
+  function seekPreviewAudio(time) {
+    const el = source.video || source.audio;
+    if (!el || !Number.isFinite(el.duration) || el.duration <= 0) return;
+    const target = Math.min(time % Math.max(0.1, el.duration), Math.max(0, el.duration - 0.05));
+    if (Math.abs(el.currentTime - target) > 0.35) {
+      try { el.currentTime = target; } catch { /* not seekable yet */ }
+    }
+  }
+
   function drawFrame(time) {
     if (!state.project || !labCtx) return;
     const p = state.project;
@@ -966,7 +1038,7 @@ video 2 0 8 demo x=0 y=0 w=640 h=360 fx="linedraw:0,1,0.84,0.62,0.7"`
     labCtx.fillStyle = "#050608";
     labCtx.fillRect(0, 0, w, h);
 
-    const active = p.clips.filter((c) => time >= c.start - 1e-6 && time < c.start + c.length - 1e-6);
+    const active = p.clips.filter((c) => c.type !== "audio" && time >= c.start - 1e-6 && time < c.start + c.length - 1e-6);
     for (const clip of active) {
       const local = time - clip.start;
       let alpha = clamp(Number.parseFloat(clip.opts.opacity ?? 1), 0, 1);
@@ -995,10 +1067,7 @@ video 2 0 8 demo x=0 y=0 w=640 h=360 fx="linedraw:0,1,0.84,0.62,0.7"`
       labCtx.clearRect(0, 0, w, h);
       labCtx.drawImage(result, 0, 0);
     }
-    if (state.playing && source.kind === "video" && source.video) {
-      if (source.video.paused) source.video.play().catch(() => {});
-    }
-    if (!state.playing && source.kind === "video" && source.video) source.video.pause();
+    syncPreviewAudio(time);
   }
 
   function updateLabTransport() {
@@ -1021,7 +1090,10 @@ video 2 0 8 demo x=0 y=0 w=640 h=360 fx="linedraw:0,1,0.84,0.62,0.7"`
     state.lastTs = ts;
     if (state.playing) {
       state.time += dt;
-      if (state.time >= state.project.length) state.time = 0;
+      if (state.time >= state.project.length) {
+        state.time = 0;
+        seekPreviewAudio(0);
+      }
       state.dirty = true;
     }
     if (state.dirty) {
@@ -1032,10 +1104,33 @@ video 2 0 8 demo x=0 y=0 w=640 h=360 fx="linedraw:0,1,0.84,0.62,0.7"`
     requestAnimationFrame(labLoop);
   }
 
-  function loadDemoMedia() {
-    if (source.objectUrl) URL.revokeObjectURL(source.objectUrl);
-    if (source.video) { source.video.pause(); source.video = null; }
-    source.objectUrl = null;
+  function clearAVMedia() {
+    if (source.video) {
+      source.video.pause();
+      source.video.removeAttribute("src");
+      source.video.load();
+      source.video = null;
+    }
+    if (source.audio) {
+      source.audio.pause();
+      source.audio.removeAttribute("src");
+      source.audio.load();
+      source.audio = null;
+    }
+    if (source.avUrl) {
+      URL.revokeObjectURL(source.avUrl);
+      source.avUrl = null;
+    }
+    source.audioAvailable = false;
+    stageAudioBadge();
+  }
+
+  function loadDemoImage() {
+    if (source.imageUrl) {
+      URL.revokeObjectURL(source.imageUrl);
+      source.imageUrl = null;
+    }
+    source.image = null;
     source.kind = "demo";
     source.ready = false;
     const img = new Image();
@@ -1044,6 +1139,7 @@ video 2 0 8 demo x=0 y=0 w=640 h=360 fx="linedraw:0,1,0.84,0.62,0.7"`
       source.image = img;
       source.ready = true;
       state.dirty = true;
+      stageAudioBadge();
     };
     img.onerror = () => {
       source.image = null;
@@ -1052,38 +1148,98 @@ video 2 0 8 demo x=0 y=0 w=640 h=360 fx="linedraw:0,1,0.84,0.62,0.7"`
     };
   }
 
+  function loadDemoMedia() {
+    clearAVMedia();
+    loadDemoImage();
+    updateVolumeUI();
+    state.time = 0;
+    state.dirty = true;
+  }
+
   function loadMediaFile(file) {
     if (!file) return;
-    if (source.objectUrl) URL.revokeObjectURL(source.objectUrl);
-    if (source.video) { source.video.pause(); source.video = null; }
-    source.objectUrl = URL.createObjectURL(file);
-    if (file.type.startsWith("video/")) {
+    const type = file.type || "";
+    state.time = 0;
+    state.dirty = true;
+
+    if (type.startsWith("image/")) {
+      clearAVMedia();
+      if (source.imageUrl) URL.revokeObjectURL(source.imageUrl);
+      source.imageUrl = URL.createObjectURL(file);
+      const img = new Image();
+      img.src = source.imageUrl;
+      img.onload = () => {
+        source.image = img;
+        source.kind = "image";
+        source.ready = true;
+        source.audioAvailable = false;
+        stageAudioBadge();
+        updateVolumeUI();
+        state.dirty = true;
+      };
+      img.onerror = () => {
+        source.ready = false;
+        state.dirty = true;
+      };
+      updateLabTransport();
+      return;
+    }
+
+    if (!type.startsWith("video/") && !type.startsWith("audio/")) return;
+
+    clearAVMedia();
+    if (!source.image) loadDemoImage();
+    source.avUrl = URL.createObjectURL(file);
+
+    if (type.startsWith("video/")) {
       const video = document.createElement("video");
-      video.src = source.objectUrl;
-      video.muted = true;
+      video.src = source.avUrl;
       video.loop = true;
       video.playsInline = true;
       video.preload = "auto";
+      video.volume = state.muted ? 0 : state.volume;
+      video.muted = state.muted;
       video.addEventListener("loadeddata", () => {
         source.video = video;
-        source.image = null;
         source.kind = "video";
         source.ready = true;
+        source.audioAvailable = true;
+        stageAudioBadge();
+        updateVolumeUI();
         state.dirty = true;
-        if (state.playing) video.play().catch(() => {});
+        seekPreviewAudio(state.time);
+        syncPreviewAudio(state.time);
       }, { once: true });
-    } else {
-      const img = new Image();
-      img.src = source.objectUrl;
-      img.onload = () => {
-        source.image = img;
-        source.video = null;
-        source.kind = "image";
-        source.ready = true;
+      video.addEventListener("error", () => {
+        source.audioAvailable = false;
+        stageAudioBadge();
         state.dirty = true;
-      };
+      });
+    } else {
+      const audio = new Audio();
+      audio.src = source.avUrl;
+      audio.loop = true;
+      audio.preload = "auto";
+      audio.volume = state.muted ? 0 : state.volume;
+      audio.muted = state.muted;
+      audio.addEventListener("loadeddata", () => {
+        source.audio = audio;
+        source.kind = "audio";
+        source.ready = true;
+        source.audioAvailable = true;
+        stageAudioBadge();
+        updateVolumeUI();
+        state.dirty = true;
+        seekPreviewAudio(state.time);
+        syncPreviewAudio(state.time);
+      }, { once: true });
+      audio.addEventListener("error", () => {
+        source.audioAvailable = false;
+        stageAudioBadge();
+        state.dirty = true;
+      });
     }
-    state.time = 0;
+    updateLabTransport();
   }
 
   function applyPreset(name) {
@@ -1134,17 +1290,30 @@ video 2 0 8 demo x=0 y=0 w=640 h=360 fx="linedraw:0,1,0.84,0.62,0.7"`
     state.playing = !state.playing;
     state.lastTs = 0;
     state.dirty = true;
-    if (!state.playing && source.video) source.video.pause();
-    if (state.playing && source.video) source.video.play().catch(() => {});
+    syncPreviewAudio(state.time);
   });
 
   labRange?.addEventListener("input", () => {
     if (!state.project) return;
     state.time = clamp(Number(labRange.value), 0, state.project.length);
     state.dirty = true;
-    if (source.video) {
-      try { source.video.currentTime = state.time % (source.video.duration || 1); } catch { /* ignore */ }
-    }
+    seekPreviewAudio(state.time);
+    syncPreviewAudio(state.time);
+  });
+
+  const labVolume = $("#lab-volume");
+  const labMute = $("#lab-mute");
+  labVolume?.addEventListener("input", () => {
+    state.volume = clamp(Number(labVolume.value), 0, 1);
+    state.muted = state.volume <= 0.001;
+    updateVolumeUI();
+    syncPreviewAudio(state.time);
+  });
+  labMute?.addEventListener("click", () => {
+    state.muted = !state.muted;
+    if (!state.muted && state.volume <= 0.001) state.volume = 0.8;
+    updateVolumeUI();
+    syncPreviewAudio(state.time);
   });
 
   $("#lab-upload")?.addEventListener("click", () => $("#lab-file")?.click());
@@ -1188,6 +1357,12 @@ video 2 0 8 demo x=0 y=0 w=640 h=360 fx="linedraw:0,1,0.84,0.62,0.7"`
     setProjectFromText(PRESETS.newblue, { resetTime: true });
     state.time = 0;
     state.dirty = true;
+    updateVolumeUI();
+    stageAudioBadge();
     requestAnimationFrame(labLoop);
+  }
+
+  if (new URLSearchParams(location.search).has("debug")) {
+    window.__tvedLabDebug = { state, source };
   }
 })();

@@ -277,7 +277,7 @@
             <p class="section-kicker"><span class="status-dot"></span> Runs in this tab</p>
             <h2>Test tved<br>without installing it.</h2>
           </div>
-          <p class="head-note">A real parser for the tved project format runs in your browser with a canvas preview. Edit the text, load your own image or video, and press play. No uploads, no accounts. The native C binary still handles final ffmpeg renders.</p>
+          <p class="head-note">A real parser for the tved project format runs in your browser with a canvas preview. Edit the text, load your own image, video, or audio, and press play. Audio from the media follows the project's <code>audio</code> lines. No uploads, no accounts. The native C binary still handles final ffmpeg renders.</p>
         </div>
 
         <div class="lab-shell" data-reveal>
@@ -324,10 +324,10 @@
               <div class="stage-canvas-wrap" id="lab-drop">
                 <canvas id="lab-canvas" width="640" height="360" aria-label="tved project preview"></canvas>
                 <div class="stage-safe" aria-hidden="true"></div>
-                <div class="stage-badge">PREVIEW</div>
+                <div class="stage-badge" id="lab-stage-badge">PREVIEW</div>
                 <div class="stage-drop-hint" id="lab-drop-hint">
                   <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 16V4m0 0 4 4m-4-4L8 8M4 16v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>
-                  Drop an image or video to test it
+                  Drop an image, video, or audio file
                 </div>
               </div>
               <div class="lab-transport">
@@ -339,9 +339,16 @@
                   <input id="lab-range" type="range" min="0" max="8" value="0" step="0.001" aria-label="Preview timeline">
                   <div class="scrub-meta"><span id="lab-time">0:00.00 / 0:08.00</span><span id="lab-effect-count">0 effects</span></div>
                 </div>
+                <div class="volume-control">
+                  <button class="icon-btn" type="button" id="lab-mute" aria-label="Mute preview audio" title="Mute preview audio">
+                    <svg class="vol-on" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9h4l4-4v14l-4-4H4V9Z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M15.5 8.5a5 5 0 0 1 0 7M18 6a8.5 8.5 0 0 1 0 12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+                    <svg class="vol-off" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9h4l4-4v14l-4-4H4V9Z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="m16 9 5 6m0-6-5 6" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+                  </button>
+                  <input id="lab-volume" type="range" min="0" max="1" value="0.8" step="0.01" aria-label="Preview volume">
+                </div>
                 <div class="media-actions">
-                  <input id="lab-file" type="file" accept="image/*,video/*" hidden>
-                  <button class="icon-btn" type="button" id="lab-upload" aria-label="Load image or video" title="Load image or video">
+                  <input id="lab-file" type="file" accept="image/*,video/*,audio/*" hidden>
+                  <button class="icon-btn" type="button" id="lab-upload" aria-label="Load image, video, or audio" title="Load image, video, or audio">
                     <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7a3 3 0 0 1 3-3h10a3 3 0 0 1 3 3v10a3 3 0 0 1-3 3H7a3 3 0 0 1-3-3V7Z" fill="none" stroke="currentColor" stroke-width="1.6"/><circle cx="9" cy="9" r="1.5" fill="currentColor"/><path d="m5 17 4.5-4.5 3 3L16 12l3 3" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
                   </button>
                   <button class="icon-btn" type="button" id="lab-source-reset" aria-label="Restore demo source" title="Restore demo source">
@@ -352,7 +359,7 @@
               <div class="lab-timeline" id="lab-timeline" aria-hidden="true">
                 <div class="lab-playhead" id="lab-playhead"></div>
               </div>
-              <p class="lab-disclaimer">Browser preview only. Final renders use the C binary and ffmpeg, so some effects and pixel formats may look different.</p>
+              <p class="lab-disclaimer">Browser preview only. Audio comes from the loaded video or audio file and follows the project's <code>audio</code> lines. Final renders use the C binary and ffmpeg, so some effects and pixel formats may look different.</p>
             </div>
           </div>
         </div>
