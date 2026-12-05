@@ -208,7 +208,7 @@ media demo assets/demo-source.jpg
 
 color 1 0 8 #07080b
 video 2 0 8 demo x=0 y=0 w=640 h=360 fx="fisheye:0.48,0.5,0.5" fx="duochrome:0.95,0.4,0.08,0.08,0.28,0.95,1" fx="aeghost:0.55,0.018,1,0.5,0.2"
-audio 1 0 8 demo vol=0.8 fadein=0.2 fadeout=0.2`,
+audio 1 0 8 demo vol=0.8`,
     clean: `# clean pass-through
 size 640x360
 fps 30
@@ -218,7 +218,7 @@ media demo assets/demo-source.jpg
 
 color 1 0 8 #07080b
 video 2 0 8 demo x=0 y=0 w=640 h=360
-audio 1 0 8 demo vol=0.8 fadein=0.2 fadeout=0.2`,
+audio 1 0 8 demo vol=0.8`,
     film: `# film grade
 size 640x360
 fps 30
@@ -228,7 +228,7 @@ media demo assets/demo-source.jpg
 
 color 1 0 8 #07080b
 video 2 0 8 demo x=0 y=0 w=640 h=360 fx="levels:0,0.02,0.98,0.01,1,1.12" fx="film:2" fx="vignette:0.5,0.85,0.6,0.5,0.5"
-audio 1 0 8 demo vol=0.8 fadein=0.2 fadeout=0.2`,
+audio 1 0 8 demo vol=0.8`,
     pixel: `# pixel / duotone rack
 size 640x360
 fps 30
@@ -238,7 +238,7 @@ media demo assets/demo-source.jpg
 
 color 1 0 8 #07080b
 video 2 0 8 demo x=0 y=0 w=640 h=360 fx="pixelate:7" fx="duochrome:0.95,0.26,0.06,0.06,0.3,0.95,1"
-audio 1 0 8 demo vol=0.8 fadein=0.2 fadeout=0.2`,
+audio 1 0 8 demo vol=0.8`,
     scan: `# scan / glow
 size 640x360
 fps 30
@@ -248,7 +248,7 @@ media demo assets/demo-source.jpg
 
 color 1 0 8 #07080b
 video 2 0 8 demo x=0 y=0 w=640 h=360 fx="wiggle:34,0.75,0.5" fx="glowpro:0.12,0.65,0,1,0.56,0.2,1" fx="vignette:0.42,1.1,0.6,0.5,0.5"
-audio 1 0 8 demo vol=0.8 fadein=0.2 fadeout=0.2`,
+audio 1 0 8 demo vol=0.8`,
     lines: `# chalk line art
 size 640x360
 fps 30
@@ -258,7 +258,7 @@ media demo assets/demo-source.jpg
 
 color 1 0 8 #050506
 video 2 0 8 demo x=0 y=0 w=640 h=360 fx="linedraw:0,1,0.84,0.62,0.7"
-audio 1 0 8 demo vol=0.8 fadein=0.2 fadeout=0.2`
+audio 1 0 8 demo vol=0.8`
   };
 
   const labSource = $("#lab-source");
@@ -281,6 +281,7 @@ audio 1 0 8 demo vol=0.8 fadein=0.2 fadeout=0.2`
     image: null,
     video: null,
     audio: null,
+    demoAudio: null,
     ready: false,
     audioAvailable: false,
     imageUrl: null,
@@ -1005,8 +1006,15 @@ audio 1 0 8 demo vol=0.8 fadein=0.2 fadeout=0.2`
     }
   }
 
+  function previewAudioElement() {
+    if (source.video) return source.video;
+    if (source.audio) return source.audio;
+    if (source.kind === "demo") return source.demoAudio;
+    return null;
+  }
+
   function syncPreviewAudio(time) {
-    const el = source.video || source.audio;
+    const el = previewAudioElement();
     if (!el) return;
     const hasAudioLines = Boolean(state.project?.clips.some((c) => c.type === "audio"));
     const active = audioClipAt(time);
@@ -1022,7 +1030,7 @@ audio 1 0 8 demo vol=0.8 fadein=0.2 fadeout=0.2`
   }
 
   function seekPreviewAudio(time) {
-    const el = source.video || source.audio;
+    const el = previewAudioElement();
     if (!el || !Number.isFinite(el.duration) || el.duration <= 0) return;
     const target = Math.min(time % Math.max(0.1, el.duration), Math.max(0, el.duration - 0.05));
     if (Math.abs(el.currentTime - target) > 0.35) {
@@ -1086,7 +1094,7 @@ audio 1 0 8 demo vol=0.8 fadein=0.2 fadeout=0.2`
       return;
     }
     if (!state.lastTs) state.lastTs = ts;
-    const dt = Math.min(0.06, (ts - state.lastTs) / 1000);
+    const dt = Math.min(0.2, (ts - state.lastTs) / 1000);
     state.lastTs = ts;
     if (state.playing) {
       state.time += dt;
@@ -1105,6 +1113,10 @@ audio 1 0 8 demo vol=0.8 fadein=0.2 fadeout=0.2`
   }
 
   function clearAVMedia() {
+    if (source.demoAudio) {
+      source.demoAudio.pause();
+      source.demoAudio.currentTime = 0;
+    }
     if (source.video) {
       source.video.pause();
       source.video.removeAttribute("src");
@@ -1151,6 +1163,11 @@ audio 1 0 8 demo vol=0.8 fadein=0.2 fadeout=0.2`
   function loadDemoMedia() {
     clearAVMedia();
     loadDemoImage();
+    if (source.demoAudio) {
+      source.demoAudio.currentTime = 0;
+      source.audioAvailable = true;
+      stageAudioBadge();
+    }
     updateVolumeUI();
     state.time = 0;
     state.dirty = true;
@@ -1160,7 +1177,10 @@ audio 1 0 8 demo vol=0.8 fadein=0.2 fadeout=0.2`
     if (!file) return;
     const type = file.type || "";
     state.time = 0;
+    state.playing = false;
+    state.lastTs = 0;
     state.dirty = true;
+    updateLabTransport();
 
     if (type.startsWith("image/")) {
       clearAVMedia();
@@ -1351,6 +1371,26 @@ audio 1 0 8 demo vol=0.8 fadein=0.2 fadeout=0.2`
   }
 
   if (labSource) {
+    const demoAudio = new Audio("assets/demo-audio.m4a");
+    demoAudio.loop = true;
+    demoAudio.preload = "auto";
+    demoAudio.volume = state.muted ? 0 : state.volume;
+    demoAudio.muted = state.muted;
+    demoAudio.addEventListener("loadeddata", () => {
+      if (source.kind === "demo") {
+        source.audioAvailable = true;
+        stageAudioBadge();
+        if (state.playing) demoAudio.play().catch(() => {});
+      }
+    }, { once: true });
+    demoAudio.addEventListener("error", () => {
+      if (source.kind === "demo") {
+        source.audioAvailable = false;
+        stageAudioBadge();
+      }
+    }, { once: true });
+    source.demoAudio = demoAudio;
+    source.audioAvailable = true;
     labSource.value = PRESETS.newblue;
     updateLineNumbers();
     loadDemoMedia();
