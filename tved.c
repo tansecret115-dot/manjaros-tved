@@ -4807,7 +4807,7 @@ typedef struct {
 } VegOpt;
 
 static const char *VIDEO_EXTS[] = {".mp4", ".mov", ".mkv", ".avi", ".wmv", ".m4v", ".mpg", ".mpeg", ".mts", ".m2ts",
-                                   ".webm", ".3gp", ".ts", ".flv", NULL};
+                                   ".webm", ".3gp", ".ts", ".flv", ".png", ".jpg", ".jpeg", ".bmp", ".webp", NULL};
 static const char *AUDIO_EXTS[] = {".wav", ".mp3", ".m4a", ".aac", ".flac", ".ogg", ".wma", ".opus", NULL};
 
 static int has_ext(const char *p, const char **list)

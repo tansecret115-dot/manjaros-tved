@@ -11,3 +11,11 @@
 *.mov
 *.parts/
 *.tved.tui-*
+
+# ehh more stuff i guess
+
+/so-much-vegs
+/VEGASProEffects
+*.veg
+*.tved
+*.raw
