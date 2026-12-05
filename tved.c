@@ -411,6 +411,46 @@ static int fx_parse_nums(const char *s, double *v, int max)
     return n;
 }
 
+/* Named Deform presets. The numbers are the legacy VEGAS 14-double layout:
+ * amount, center-image flag, two unused, shear x/y, squeeze top/bottom/left/right,
+ * curve top/bottom/left/right. */
+typedef struct { const char *name; double p[14]; } DeformPreset;
+static const DeformPreset DEFORM_PRESETS[] = {
+    { "shear-horizontally", { 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0 } },
+    { "shear-vertically",   { 1, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0 } },
+    { "squeeze-top",        { 1, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0 } },
+    { "squeeze-bottom",     { 1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0 } },
+    { "squeeze-left",       { 1, 1, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0 } },
+    { "squeeze-right",      { 1, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0 } },
+    { "curve-top",          { 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0 } },
+    { "curve-bottom",       { 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0 } },
+    { "curve-left",         { 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0 } },
+    { "curve-right",        { 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 } },
+    { "bend-vertically",    { 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0 } },
+    { "compress-horizontally", { 0.5, 1, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0 } },
+    { "compress-vertically",   { 0.5, 1, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0 } },
+    { "divided",            { -0.12, 1, 0, 0, 1, -1, 0, -1, 1, 1, -1, 1, 1, 1 } },
+    { "multiplied",         { -0.12, 1, 0, 0, -1, 1, 0, -1, 1, 1, -1, 1, -1, -1 } },
+};
+
+static const double *deform_preset_lookup(const char *name)
+{
+    for (size_t i = 0; i < sizeof DEFORM_PRESETS / sizeof DEFORM_PRESETS[0]; i++)
+        if (!strcmp(name, DEFORM_PRESETS[i].name)) return DEFORM_PRESETS[i].p;
+    return NULL;
+}
+
+static const char *deform_preset_name(const double *p)
+{
+    for (size_t i = 0; i < sizeof DEFORM_PRESETS / sizeof DEFORM_PRESETS[0]; i++) {
+        int same = 1;
+        for (int k = 0; k < 14; k++)
+            if (fabs(p[k] - DEFORM_PRESETS[i].p[k]) > 1e-9) { same = 0; break; }
+        if (same) return DEFORM_PRESETS[i].name;
+    }
+    return NULL;
+}
+
 /* fx="name[:p1,p2,...]" - one effect, so a project can use every effect in the importer's
  * vocabulary (and repeat them in any order). Names are the ones `tved help` lists. */
 static int fx_parse(Project *P, int ln, Clip *c, const char *s)
@@ -424,8 +464,15 @@ static int fx_parse(Project *P, int ln, Clip *c, const char *s)
     const char *n = buf;
     Fx *f = fx_new(c);
     double *q = f->p;
-    int nv = params ? fx_parse_nums(params, q, FX_MAXP) : 0;
-    if (nv < 0) { perr(P, ln, "fx: bad number list in '%s'", s); c->nfx--; return 0; }
+    const double *dp = (!strcmp(n, "deform") && params) ? deform_preset_lookup(params) : NULL;
+    int nv;
+    if (dp) {
+        memcpy(q, dp, sizeof(double) * 14);
+        nv = 14;
+    } else {
+        nv = params ? fx_parse_nums(params, q, FX_MAXP) : 0;
+        if (nv < 0) { perr(P, ln, "fx: bad number list in '%s'", s); c->nfx--; return 0; }
+    }
     snprintf(f->name, sizeof f->name, "%.79s", n);
     if (!strcmp(n, "invert")) { f->type = FXE_INVERT; if (nv < 1) q[0] = 1; }
     else if (!strcmp(n, "gray") || !strcmp(n, "bw") || !strcmp(n, "blackandwhite")) {
@@ -5033,11 +5080,16 @@ static void emit_vfx(Str *b, const VFx *v)
         for (int i = 0; i < 11; i++) sa(b, "%s%.9g", i ? "," : "", q[i]);
         sa(b, "\"");
         break;
-    case FXE_DEFORM:
-        sa(b, " fx=\"deform:");
-        for (int i = 0; i < 14; i++) sa(b, "%s%.9g", i ? "," : "", q[i]);
-        sa(b, "\"");
+    case FXE_DEFORM: {
+        const char *dn = deform_preset_name(q);
+        if (dn) sa(b, " fx=\"deform:%s\"", dn);
+        else {
+            sa(b, " fx=\"deform:");
+            for (int i = 0; i < 14; i++) sa(b, "%s%.9g", i ? "," : "", q[i]);
+            sa(b, "\"");
+        }
         break;
+    }
     case FXE_SWIRL: sa(b, " fx=\"vswirl:%.9g,%.9g,%.9g,%.9g,%.9g\"", q[0], q[1], q[2], q[3], q[4]); break;
     case FXE_SWIRL_DEG: sa(b, " fx=\"swirl2:%.9g,%.9g\"", q[0], q[1]); break;
     case FXE_BULGE: sa(b, " fx=\"bulge:%.9g,%.9g\"", q[0], q[1]); break;
@@ -5795,7 +5847,7 @@ static void usage(void)
          "    glow=RADIUS,INTENSITY,THRESHOLD,R,G,B,SAT,HUE,VIGNETTE,MONOCHROME\n"
          "    echo=FRAMES,OPACITY shake=AMPLITUDE,FREQUENCY vignette=STRENGTH,RADIUS,SOFTNESS,CX,CY\n"
          "    crop=ANCHOR,XSCALE,YSCALE,X,Y,ANGLE,OPACITY\n"
-         "    deform=14 values vswirl=AMOUNT,CX,CY,SX,SY vwave=FX,FY,AX,AY,PHX,PHY\n"
+         "    deform=14 values|divided|multiplied|shear-horizontally|... vswirl=AMOUNT,CX,CY,SX,SY vwave=FX,FY,AX,AY,PHX,PHY\n"
          "    cookie=SHAPE,METHOD,SIZE,FEATHER,BORDER,REPX,REPY,CX,CY,R,G,B\n"
          "    spherize=AMOUNT,CX,CY,SX,SY vpinch=AMOUNT,CX,CY,SX,SY\n"
          "    timecode=FORMAT,HALIGN,VALIGN,WIDTH,HEIGHT   event timecode overlay\n"

@@ -106,6 +106,15 @@ fx="NAME:numbers"
 
 Effects run in the order written. Effects imported from VEGAS are written the same way, so a project is portable and editable after import.
 
+Named Deform presets can be used directly:
+
+```text
+fx="deform:divided"
+fx="deform:multiplied"
+fx="deform:curve-top"
+fx="deform:shear-horizontally"
+```
+
 A project-wide video output effect can be added after compositing:
 
 ```text
