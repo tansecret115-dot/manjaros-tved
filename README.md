@@ -181,6 +181,7 @@ Useful import options:
 - `--limit SEC` — import only the first part of the timeline
 - `--src-offset SEC` — shift source in-points
 - `--skip-audio NAME` — leave out one source's audio
+- `--musicoverride FILE` — with `--all-media FILE`, keep video sources on that file but give music/audio-only sources this file
 - `--no-speed`, `--no-cutoff`, `--no-pancrop`, `--no-generators`, `--no-fx`, `--no-video`
 - `--last-in-front`, `--blend TRACK=MODE`, `--font FILE`, `--time-unit N`
 

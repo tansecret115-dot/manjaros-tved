@@ -4857,7 +4857,7 @@ static int load_veg(Veg *V, const char *file, double tu)
 /* ------------------------------------------------------------ veg -> tved */
 
 typedef struct {
-    const char *media_dir, *all_media, *font, *coord, *music;
+    const char *media_dir, *all_media, *font, *coord, *music, *music_override;
     char *media_over[64]; int nmedia_over;
     char *skip_audio[64]; int nskip;
     char *repl_m[64], *repl_a[64];          /* -m1 .. -m64, -a1 .. */
@@ -5273,6 +5273,33 @@ static char *veg_to_tved(const char *vegfile, VegOpt *O)
         if (!replaced) fprintf(stderr, "tved: warning: no MP3/WAV audio source found in project\n");
     }
 
+    char music_override[2048] = "";
+    if (O->music_override) {
+        abs_path(O->music_override, music_override, sizeof music_override);
+        if (access(music_override, R_OK)) {
+            fprintf(stderr, "tved: music override file cannot be opened: %s\n", music_override);
+            return NULL;
+        }
+    }
+
+    /* If the project's music has no media path at all, create a synthetic media
+     * entry for --musicoverride and attach those otherwise-unusable audio events
+     * to it. This is how the Sparta remix's missing music track works. */
+    int music_mi = -1;
+    if (music_override[0]) {
+        music_mi = V.nmedia;
+        V.mname = xrealloc(V.mname, sizeof *V.mname * (size_t)(V.nmedia + 1));
+        V.mpath = xrealloc(V.mpath, sizeof *V.mpath * (size_t)(V.nmedia + 1));
+        snprintf(V.mname[music_mi], 512, "__music_override__");
+        snprintf(V.mpath[music_mi], 2048, "%s", music_override);
+        V.nmedia++;
+        for (int i = 0; i < V.nev; i++) {
+            VEv *e = &V.ev[i];
+            if (e->kind != 0 || path_of(&V, e->name) >= 0) continue;
+            snprintf(e->name, sizeof e->name, "%s", V.mname[music_mi]);
+        }
+    }
+
     /* which events are used */
     VEv **vids = malloc(sizeof(VEv *) * (size_t)(V.nev + 1)), **auds = malloc(sizeof(VEv *) * (size_t)(V.nev + 1));
     int nv = 0, na = 0;
@@ -5294,12 +5321,31 @@ static char *veg_to_tved(const char *vegfile, VegOpt *O)
     }
     if (!nv && !na) { fprintf(stderr, "tved: no usable clips found in %s\n", vegfile); return NULL; }
 
-    /* replacing sources: -mN / -aN / --all-media */
+    /* Work out which original sources are music before --all-media overwrites
+     * their paths. --musicoverride can then put music back into those sources
+     * while video sources keep the --all-media file. */
+    int *music_media = calloc(V.nmedia ? (size_t)V.nmedia : 1, sizeof(int));
+    int *used_v = calloc(V.nmedia ? (size_t)V.nmedia : 1, sizeof(int));
+    int *used_a = calloc(V.nmedia ? (size_t)V.nmedia : 1, sizeof(int));
+    int any_music = 0;
+    for (int i = 0; i < V.nev; i++) {
+        int mi = path_of(&V, V.ev[i].name);
+        if (mi < 0) continue;
+        if (V.ev[i].kind == 1) used_v[mi] = 1;
+        else if (V.ev[i].kind == 0) used_a[mi] = 1;
+    }
+    for (int i = 0; i < V.nmedia; i++)
+        if (!used_v[i] && (used_a[i] || is_music_path(V.mpath[i]))) { music_media[i] = 1; any_music = 1; }
+    if (music_mi >= 0) { music_media[music_mi] = 1; any_music = 1; }
+
+    /* replacing sources: -mN / -aN / --all-media / --musicoverride */
     char all_media[2048] = "";
     if (O->all_media) {
         abs_path(O->all_media, all_media, sizeof all_media);
         if (access(all_media, R_OK)) { fprintf(stderr, "tved: replacement file not found: %s\n", all_media); return NULL; }
     }
+    if (O->music_override && !any_music)
+        fprintf(stderr, "tved: warning: --musicoverride found no music sources\n");
     Str listing = {0};
     for (int pass = 0; pass < 2; pass++) {
         VEv **grp = pass ? auds : vids;
@@ -5341,15 +5387,17 @@ static char *veg_to_tved(const char *vegfile, VegOpt *O)
                 abs_path(repl[k], nw, sizeof nw);
                 if (access(nw, R_OK)) { fprintf(stderr, "tved: replacement file not found: %s\n", nw); return NULL; }
             } else if (all_media[0]) snprintf(nw, sizeof nw, "%s", all_media);
-            if (nw[0] && !ff_has_stream(nw, pass ? 'a' : 'v')) {
+            int mi = path_of(&V, order[k]);
+            int use_music = music_override[0] && mi >= 0 && music_media[mi];
+            const char *final = use_music ? music_override : (nw[0] ? nw : (mi >= 0 ? V.mpath[mi] : order[k]));
+            if ((nw[0] || use_music) && !ff_has_stream(final, pass ? 'a' : 'v')) {
                 fprintf(stderr, "tved: warning: %s has no %s stream; leaving out %s source %c%d (\"%s\")\n",
-                        nw, label, label, letter, k + 1, order[k]);
+                        final, label, label, letter, k + 1, order[k]);
                 drop[k] = 1;
             }
-            int mi = path_of(&V, order[k]);
-            snprintf(src[k], 2048, "%s", nw[0] ? nw : (mi >= 0 ? V.mpath[mi] : order[k]));
+            snprintf(src[k], 2048, "%s", final);
             sa(&listing, "  %s %c%d: \"%s\" -> %s%s\n", label, letter, k + 1, order[k], src[k],
-               !nw[0] ? "  (original)" : drop[k] ? "  (no such stream, skipped)" : "");
+               use_music ? "  (music override)" : !nw[0] ? "  (original)" : drop[k] ? "  (no such stream, skipped)" : "");
         }
         int w = 0;
         for (int i = 0; i < *ng; i++) {
@@ -5584,6 +5632,7 @@ static char *veg_to_tved(const char *vegfile, VegOpt *O)
         }
     }
     free(vids); free(auds); free(mpaths); free(mnames); free(skipped); free(fxdone); free(fxskip);
+    free(music_media); free(used_v); free(used_a);
     sfree(&lines); sfree(&alines); sfree(&listing);
     return out.s;
 }
@@ -5609,6 +5658,7 @@ static int pull_veg_opts(int argc, char **argv, int from, VegOpt *O)
         else if (!strncmp(a, "--skip-audio=", 13)) { if (O->nskip < 64) O->skip_audio[O->nskip++] = (char *)a + 13; }
         else if (!strcmp(a, "--skip-audio")) { TAKE(); if (O->nskip < 64) O->skip_audio[O->nskip++] = argv[i]; }
         else if (!strcmp(a, "--all-media")) { TAKE(); O->all_media = argv[i]; }
+        else if (!strcmp(a, "--musicoverride")) { TAKE(); O->music_override = argv[i]; }
         else if (!strcmp(a, "--music")) { TAKE(); O->music = argv[i]; }
         else if (!strcmp(a, "--font")) { TAKE(); O->font = argv[i]; }
         else if (!strcmp(a, "--coord")) { TAKE(); O->coord = argv[i]; }
@@ -5807,6 +5857,7 @@ static void usage(void)
          "  --media-dir DIR            find the sources in DIR (by file name)\n"
          "  --media NAME=FILE          use FILE for the source called NAME\n"
          "  --all-media FILE           use FILE for every source\n"
+         "  --musicoverride FILE       after --all-media, use FILE for music sources (video stays as --all-media)\n"
          "  --music (path to audio/video here)   replace MP3/WAV music sources (optional; also works on .tved render/frame)\n"
          "  -m1 FILE -m2 ...           replace the 1st, 2nd... video source (numbered by first use)\n"
          "  -a1 FILE -a2 ...           the same for audio sources\n"
