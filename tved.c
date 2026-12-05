@@ -5857,7 +5857,7 @@ static void usage(void)
          "  --media-dir DIR            find the sources in DIR (by file name)\n"
          "  --media NAME=FILE          use FILE for the source called NAME\n"
          "  --all-media FILE           use FILE for every source\n"
-         "  --musicoverride FILE       after --all-media, use FILE for music sources (video stays as --all-media)\n"
+         "  --musicoverride FILE       required (no default): replace music sources with FILE\n"
          "  --music (path to audio/video here)   replace MP3/WAV music sources (optional; also works on .tved render/frame)\n"
          "  -m1 FILE -m2 ...           replace the 1st, 2nd... video source (numbered by first use)\n"
          "  -a1 FILE -a2 ...           the same for audio sources\n"
