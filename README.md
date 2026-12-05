@@ -23,7 +23,7 @@ It also includes a VEGAS-style TUI with a live preview, timeline, clip trimming,
 ## Features
 
 - **Plain-text projects** — readable, scriptable, and easy to edit by hand.
-- **VEGAS `.veg` import** — tracks, clips, Pan/Crop, fades, speed, pitch, generators, and effect chains.
+- **VEGAS `.veg` import** — tracks, clips, Pan/Crop, Track Motion 2D shadows, fades, speed, pitch, generators, and effect chains.
 - **VEGAS effects** — Color Curves, Levels, HSL, Color Corrector, Chroma Keyer, Gradient Map, blurs, Threshold, Cookie Cutter, Spherize, Pinch/Punch, Mirror, Deform, Convolution, Unsharp Mask, Pixelate, TV Simulator, Film Effects, News Print, Light Rays, Border, Bump Map, Lens Flare, Crop, Timecode, and more.
 - **NewBlue effects** — AE Ghost, AE Line Drawing, LE Glow Pro, ME Wiggle, V4 Fish Eye, and AE DuoChrome.
 - **3D Shadow** — a floor-level shadow/extrusion card for layered roomscan-style panels.
@@ -213,10 +213,10 @@ Useful import options:
 - `--src-offset SEC` — shift source in-points
 - `--skip-audio NAME` — leave out one source's audio
 - `--musicoverride FILE` — required (no default); use this music file instead of the project's music/audio-only sources
-- `--no-speed`, `--no-cutoff`, `--no-pancrop`, `--no-generators`, `--no-fx`, `--no-video`
+- `--no-speed`, `--no-cutoff`, `--no-pancrop`, `--no-track-shadow`, `--no-generators`, `--no-fx`, `--no-video`
 - `--last-in-front`, `--blend TRACK=MODE`, `--font FILE`, `--time-unit N`
 
-During import, tved reports which effects were copied. Effects it cannot reproduce are listed instead of being silently dropped.
+During import, tved reports which effects were copied. Effects it cannot reproduce are listed instead of being silently dropped. Track Motion 2D shadows are imported automatically; use `--no-track-shadow` to ignore them.
 
 ## Rendering
 

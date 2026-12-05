@@ -3790,7 +3790,7 @@ typedef struct {
     int seq;                             /* file order, for stable sorts */
 } VEv;
 
-typedef struct { int has; double x, y, w, h; } VTm;
+typedef struct { int has, shadow; double x, y, w, h, sh_dx, sh_dy, sh_blur, sh_op; } VTm;
 typedef struct { int has; unsigned a; int b; int plug; double level; int level_has; double avolume; int avolume_has; } VComp;
 
 typedef struct {
@@ -4863,6 +4863,15 @@ static int collect_cb(Veg *V, const char *g, size_t o, size_t sz, int isl, void 
     } else if (!strncmp(g, "cd6915d8", 8) && bl >= 136 && C->ti < 512) {
         VTm *t = &V->tm[C->ti];
         t->has = 1; t->x = rdd(b + 88); t->y = rdd(b + 96); t->w = rdd(b + 120); t->h = rdd(b + 128);
+        if (bl >= 0x1d0) {
+            double sx = rdd(b + 0x138), sy = rdd(b + 0x140), blur = rdd(b + 0x1c8);
+            if (isfinite(sx) && isfinite(sy) && isfinite(blur) &&
+                fabs(sx) < 4 && fabs(sy) < 4 && blur >= 0 && blur < 4 &&
+                (fabs(sx) > 1e-6 || fabs(sy) > 1e-6 || blur > 1e-6)) {
+                t->shadow = 1;
+                t->sh_dx = sx; t->sh_dy = sy; t->sh_blur = blur; t->sh_op = 0.6;
+            }
+        }
     }
     if (isl) collect(V, o + 40, o + sz, C->ti);
     return 0;
@@ -5175,7 +5184,7 @@ typedef struct {
     char *repl_m[64], *repl_a[64];          /* -m1 .. -m64, -a1 .. */
     char fx_clip[64][512]; int fx_clip_num[64]; int nfx_clip;
     int blend_trk[64]; char blend_mode[64][16]; int nblend;
-    int size_w, size_h, ar, no_audio, no_video, no_pancrop, no_speed, no_cutoff, last_in_front,
+    int size_w, size_h, ar, no_audio, no_video, no_pancrop, no_track_shadow, no_speed, no_cutoff, last_in_front,
         no_rubberband, no_generators, no_fx, quiet;
     double fps, limit, src_offset, tu;
 } VegOpt;
@@ -5944,6 +5953,11 @@ static char *veg_to_tved(const char *vegfile, VegOpt *O)
         double rw = W * sxm, rh = H * sym, rx = tcx - rw / 2, ry = tcy - rh / 2;
         if (fabs(rx) > 0.5 || fabs(ry) > 0.5 || fabs(rw - W) > 0.5 || fabs(rh - H) > 0.5)
             sa(&lines, " x=%d y=%d w=%d h=%d", (int)pyround(rx), (int)pyround(ry), (int)pyround(rw), (int)pyround(rh));
+        if (!O->no_track_shadow && e->track >= 0 && e->track < 512 && V.tm[e->track].shadow) {
+            VTm *tm = &V.tm[e->track];
+            sa(&lines, " shadow=%.4f,%.4f,%.4f,%.4f",
+               tm->sh_dx * H, -tm->sh_dy * H, fabs(tm->sh_blur) * H, tm->sh_op);
+        }
         if (fxo.s) sa(&lines, "%s", fxo.s);
         if (vlevel < 0.999) sa(&lines, " opacity=%.6f", vlevel);
         if (e->fade_in > 1e-6) sa(&lines, " fadein=%.6f,%s", e->fade_in, fade_curve_name(e->fade_in_curve));
@@ -6066,6 +6080,7 @@ static int pull_veg_opts(int argc, char **argv, int from, VegOpt *O)
         }
         else if (!strcmp(a, "--no-video")) O->no_video = 1;
         else if (!strcmp(a, "--no-pancrop")) O->no_pancrop = 1;
+        else if (!strcmp(a, "--no-track-shadow")) O->no_track_shadow = 1;
         else if (!strcmp(a, "--no-speed")) O->no_speed = 1;
         else if (!strcmp(a, "--no-cutoff")) O->no_cutoff = 1;
         else if (!strcmp(a, "--last-in-front")) O->last_in_front = 1;
@@ -6106,7 +6121,10 @@ static int veg_info(const char *file, double tu)
         if (!n) continue;
         printf("    %2d %-5s %4d clips  %8.3f-%8.3f s  %-28.28s", t + 1, kind == 0 ? "audio" : kind == 1 ? "video" : "?", n, s, e2, name);
         if (npc) printf("  pan/crop %d", npc);
-        if (t < 512 && V.tm[t].has) printf("  motion x=%.3g y=%.3g", V.tm[t].x, V.tm[t].y);
+        if (t < 512 && V.tm[t].has) {
+            printf("  motion x=%.3g y=%.3g", V.tm[t].x, V.tm[t].y);
+            if (V.tm[t].shadow) printf(" shadow %.3g,%.3g blur %.3g", V.tm[t].sh_dx, V.tm[t].sh_dy, V.tm[t].sh_blur);
+        }
         if (t < 512 && V.comp[t].has && (V.comp[t].a || V.comp[t].plug)) printf("  composite %u%s", V.comp[t].a, V.comp[t].plug ? "+plugin" : "");
         if (t < 512) nfx += V.ntfx[t];
         if (nfx) printf("  effects %d", nfx);
@@ -6223,7 +6241,7 @@ static void usage(void)
          "  -a1 FILE -a2 ...           the same for audio sources\n"
          "  --skip-audio NAME          leave out that source's sound (repeatable)\n"
          "  --size WxH --fps N --ar HZ (default: the project's own)   --limit SEC  --src-offset SEC\n"
-         "  --no-speed --no-cutoff --no-pancrop --no-generators --no-fx --no-video --no-rubberband\n"
+         "  --no-speed --no-cutoff --no-pancrop --no-track-shadow --no-generators --no-fx --no-video --no-rubberband\n"
          "  --fx-clip N=EFFECT[=VALUE]  extra effect on video clip N (tv wavev invert gray hue sat punch ...)\n"
          "  --last-in-front  --blend TRACK=MODE  --font FILE  --coord WxH  --time-unit N (default 1e7)\n"
          "\n"
