@@ -16,7 +16,7 @@ It also includes a VEGAS-style TUI with a live preview, timeline, clip trimming,
 
 - **Plain-text projects** — readable, scriptable, and easy to edit by hand.
 - **VEGAS `.veg` import** — tracks, clips, Pan/Crop, fades, speed, pitch, generators, and effect chains.
-- **VEGAS effects** — Color Curves, HSL, Color Corrector, Gradient Map, blurs, Threshold, Cookie Cutter, Spherize, Pinch/Punch, Mirror, Deform, Convolution, Unsharp Mask, Pixelate, TV Simulator, Film Effects, News Print, Light Rays, Border, Bump Map, Lens Flare, Crop, Timecode, and more.
+- **VEGAS effects** — Color Curves, Levels, HSL, Color Corrector, Chroma Keyer, Gradient Map, blurs, Threshold, Cookie Cutter, Spherize, Pinch/Punch, Mirror, Deform, Convolution, Unsharp Mask, Pixelate, TV Simulator, Film Effects, News Print, Light Rays, Border, Bump Map, Lens Flare, Crop, Timecode, and more.
 - **Audio effects** — vibrato, tremolo, echo, reverb, chorus, flanger, phaser, bitcrush, EQ, filters, and fades.
 - **Terminal timeline editor** — VEGAS-like layout, live preview, mouse and keyboard editing.
 - **Fast ffmpeg rendering** — chunked, optionally parallel, with hardware encoder support.
@@ -96,6 +96,8 @@ Short effects can be written directly:
 ```text
 video 1 0 4 clip hue=180 sat=2 swirl=180,1.5 invert=1
 video 2 0 4 clip fx="tv:1" fx="vignette:0.6,0.5,0.5,0.5,0.5"
+video 3 0 4 clip fx="levels:0,0,1,0,1,2"
+video 4 0 4 clip fx="chromakey:0.16,0.956,0.094,0,1,0"
 ```
 
 The generic form is:

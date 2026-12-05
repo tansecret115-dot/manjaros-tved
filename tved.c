@@ -193,6 +193,7 @@ enum {
     FXE_INVLUM, FXE_PUNCH, FXE_TIMECODE, FXE_FILM, FXE_CURVES,
     FXE_NEWSPRINT, FXE_LIGHTRAYS, FXE_BORDER, FXE_BUMPMAP, FXE_LENSFLARE, FXE_GLOW,
     FXE_ECHO, FXE_SHAKE, FXE_VIGNETTE, FXE_CROP,
+    FXE_LEVELS, FXE_CHROMAKEY,
     /* legacy tved effects, kept so older projects and the short text options still work */
     FXE_SWIRL_DEG, FXE_BULGE, FXE_WAVE_PIX, FXE_SHARPEN, FXE_UNSHARP, FXE_PIXELATE,
     FXE_MIRROR, FXE_FLIP, FXE_EDGES, FXE_CONV
@@ -662,6 +663,20 @@ static int fx_parse(Project *P, int ln, Clip *c, const char *s)
         q[4] = nv > 4 ? fx_clamp(q[4], 0, 1) : 0.5;
         q[5] = nv > 5 ? q[5] : 0;
         q[6] = nv > 6 ? fx_clamp(q[6], 0, 1) : 1;
+    }
+    else if (!strcmp(n, "levels")) {
+        f->type = FXE_LEVELS;
+        f->ip[0] = nv > 0 ? (int)fx_clamp(q[0], 0, 3) : 0;
+        double d[5] = { 0, 1, 0, 1, 1 };
+        for (int k = 0; k < 5; k++) q[k] = nv > k + 1 ? q[k + 1] : d[k];
+        if (q[1] - q[0] < 1e-5) q[1] = q[0] + 1e-5;
+        if (q[4] < 0.01) q[4] = 0.01;
+    }
+    else if (!strcmp(n, "chromakey") || !strcmp(n, "chromakeyer")) {
+        f->type = FXE_CHROMAKEY;
+        double d[6] = { 0.16, 0.956, 0.094, 0, 1, 0 };
+        for (int k = 0; k < 6; k++) q[k] = nv > k ? q[k] : d[k];
+        f->ip[0] = nv > 6 && q[6] != 0;
     }
     else if (!strcmp(n, "seccc") || !strcmp(n, "colorcorrectorsecondary") || !strcmp(n, "secondary")) {
         f->type = FXE_SECCC;
@@ -1604,7 +1619,7 @@ static int fx_is_point(const Fx *f)
     case FXE_INVERT: case FXE_GRAY: case FXE_HSL: case FXE_SEPIA: case FXE_BRICON:
     case FXE_MATRIX: return f->ip[3] == 0;
     case FXE_LAB: case FXE_COLORCORR: case FXE_GRADIENT:
-    case FXE_THRESHOLD: case FXE_SECCC: case FXE_CURVES:
+    case FXE_THRESHOLD: case FXE_SECCC: case FXE_CURVES: case FXE_LEVELS:
         return 1;
     default: return 0;
     }
@@ -1839,6 +1854,19 @@ static void fx_point(const Fx *f, double c[3])
         for (int i = 0; i < 3; i++) {
             double o = in[i] + (g[i] - in[i]) * ga;
             c[i] = in[i] + (o - in[i]) * amount;
+        }
+        break;
+    }
+    case FXE_LEVELS: {
+        double lo = p[0], hi = p[1], out0 = p[2], out1 = p[3], gam = p[4];
+        if (hi - lo < 1e-5) hi = lo + 1e-5;
+        if (gam < 0.01) gam = 0.01;
+        int ch = f->ip[0];
+        for (int i = 0; i < 3; i++) {
+            if (ch && ch != i + 1) continue;
+            double v = fx_clamp((c[i] - lo) / (hi - lo), 0, 1);
+            v = pow(v, 1.0 / gam);
+            c[i] = out0 + v * (out1 - out0);
         }
         break;
     }
@@ -2624,6 +2652,32 @@ static void effects(Str *f, Project *P, Clip *c, int w, int h, const char *workd
             if (fabs(e->p[5]) > 1e-4)
                 sa(f, ",rotate=%.6f*PI/180:fillcolor=black@0:ow=iw:oh=ih", e->p[5]);
             if (op < 0.999) sa(f, ",format=rgba,colorchannelmixer=aa=%.6f", op);
+            break;
+        }
+        case FXE_CHROMAKEY: {
+            double kr = fx_clamp(e->p[0], 0, 1), kg = fx_clamp(e->p[1], 0, 1), kb = fx_clamp(e->p[2], 0, 1);
+            double low = fx_clamp(e->p[3], 0, 1), high = fx_clamp(e->p[4], 0, 1);
+            double blur = fx_clamp(e->p[5], 0, 1);
+            if (high <= low + 1e-5) high = low + 1e-5;
+            double yk = 0.299 * kr + 0.587 * kg + 0.114 * kb;
+            double cbk = (kb - yk) / 1.772, crk = (kr - yk) / 1.402;
+            Str ex = {0};
+            sa(&ex, "clip((2.0*sqrt(pow((b(X,Y)/255.0-(0.299*(r(X,Y)/255.0)+0.587*(g(X,Y)/255.0)+0.114*(b(X,Y)/255.0)))/1.772-(%.7f),2)"
+                     "+pow((r(X,Y)/255.0-(0.299*(r(X,Y)/255.0)+0.587*(g(X,Y)/255.0)+0.114*(b(X,Y)/255.0)))/1.402-(%.7f),2))-%.7f)/%.7f,0,1)",
+               cbk, crk, low, high - low);
+            if (e->ip[0]) {
+                sa(f, ",format=rgba,geq=r='clip(255*(%s),0,255)':g='clip(255*(%s),0,255)':"
+                      "b='clip(255*(%s),0,255)':a='255'", ex.s, ex.s, ex.s);
+            } else {
+                sa(f, ",format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='clip(255*(%s),0,255)'", ex.s);
+                if (blur > 0.001) {
+                    double sigma = blur * fmin(w, h) * 0.05;
+                    if (sigma < 0.5) sigma = 0.5;
+                    sa(f, ",format=rgba,split[%s][%s];[%s]alphaextract,gblur=sigma=%.4f[%s];[%s][%s]alphamerge",
+                       l2, l3, l3, sigma, l4, l2, l4);
+                }
+            }
+            sfree(&ex);
             break;
         }
         case FXE_LENSFLARE: {
@@ -3759,6 +3813,31 @@ static void ofx_effect(VFx *v, const char *id, const char *preset, const OfxPara
             else m = 1;                                /* -90/270: Reflect Right */
         }
         v->prm[0] = m;
+        return;
+    }
+    if (ci_contains(id, ":chromakeyer")) {
+        v->type = FXE_CHROMAKEY;
+        const OfxParam *c = ofx_find(ps, np, "Color");
+        for (int i = 0; i < 3; i++) v->prm[i] = c && i < c->nv ? c->v[i] : (i == 1 ? 1 : 0);
+        v->prm[3] = ofx_get(ps, np, "LowThreshold", 0);
+        v->prm[4] = ofx_get(ps, np, "HighThreshold", 1);
+        v->prm[5] = ofx_get(ps, np, "BlurAmount", 0);
+        v->ip[0] = ofx_get(ps, np, "ShowMaskOnly", 0) != 0;
+        return;
+    }
+    if (ci_contains(id, ":levels")) {
+        v->type = FXE_LEVELS;
+        v->ip[0] = (int)ofx_get(ps, np, "Channel", 0);
+        v->prm[0] = ofx_get(ps, np, "InputStart", 0);
+        v->prm[1] = ofx_get(ps, np, "InputEnd", 1);
+        v->prm[2] = ofx_get(ps, np, "OutputStart", 0);
+        v->prm[3] = ofx_get(ps, np, "OutputEnd", 1);
+        v->prm[4] = ofx_get(ps, np, "Gamma", 1);
+        if (v->prm[1] - v->prm[0] < 1e-5) v->prm[1] = v->prm[0] + 1e-5;
+        if (v->prm[4] < 0.01) v->prm[4] = 0.01;
+        if (fabs(v->prm[0]) < 1e-9 && fabs(v->prm[1] - 1) < 1e-9 &&
+            fabs(v->prm[2]) < 1e-9 && fabs(v->prm[3] - 1) < 1e-9 &&
+            fabs(v->prm[4] - 1) < 1e-9) v->type = VFX_NOOP;
         return;
     }
     if (ci_contains(id, ":bumpmap")) {
@@ -5053,6 +5132,8 @@ static const char *vfx_type_name(int t)
     case FXE_SHAKE: return "Shake";
     case FXE_VIGNETTE: return "Vignette";
     case FXE_CROP: return "Crop";
+    case FXE_LEVELS: return "Levels";
+    case FXE_CHROMAKEY: return "Chroma Keyer";
     case FXE_MIRROR: return "Mirror";
     case FXE_FLIP: return "Flip";
     case FXE_CONV: return "Convolution Kernel";
@@ -5193,6 +5274,15 @@ static void emit_vfx(Str *b, const VFx *v)
     case FXE_CROP:
         sa(b, " fx=\"crop:%d,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g\"",
            (int)v->prm[0], v->prm[1], v->prm[2], v->prm[3], v->prm[4], v->prm[5], v->prm[6]);
+        break;
+    case FXE_LEVELS:
+        sa(b, " fx=\"levels:%d,%.9g,%.9g,%.9g,%.9g,%.9g\"", v->ip[0],
+           v->prm[0], v->prm[1], v->prm[2], v->prm[3], v->prm[4]);
+        break;
+    case FXE_CHROMAKEY:
+        sa(b, " fx=\"chromakey:");
+        for (int i = 0; i < 6; i++) sa(b, "%s%.9g", i ? "," : "", v->prm[i]);
+        sa(b, ",%d\"", v->ip[0]);
         break;
     default: break;
     }
@@ -5935,6 +6025,8 @@ static void usage(void)
          "    glow=RADIUS,INTENSITY,THRESHOLD,R,G,B,SAT,HUE,VIGNETTE,MONOCHROME\n"
          "    echo=FRAMES,OPACITY shake=AMPLITUDE,FREQUENCY vignette=STRENGTH,RADIUS,SOFTNESS,CX,CY\n"
          "    crop=ANCHOR,XSCALE,YSCALE,X,Y,ANGLE,OPACITY\n"
+         "    levels=CHANNEL,IN_LO,IN_HI,OUT_LO,OUT_HI,GAMMA\n"
+         "    chromakey=R,G,B,LOW,HIGH,BLUR[,SHOWMASK]\n"
          "    deform=14 values|divided|multiplied|shear-horizontally|... vswirl=AMOUNT,CX,CY,SX,SY vwave=FX,FY,AX,AY,PHX,PHY\n"
          "    cookie=SHAPE,METHOD,SIZE,FEATHER,BORDER,REPX,REPY,CX,CY,R,G,B\n"
          "    spherize=AMOUNT,CX,CY,SX,SY vpinch=AMOUNT,CX,CY,SX,SY\n"
