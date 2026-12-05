@@ -1,0 +1,1181 @@
+/* ================================================================
+   tved — site behaviour
+   ================================================================ */
+(() => {
+  "use strict";
+
+  const $ = (sel, root = document) => root.querySelector(sel);
+  const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
+  const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+  const fmtTime = (s, dec = 0) => {
+    if (!Number.isFinite(s) || s < 0) s = 0;
+    const m = Math.floor(s / 60);
+    const sec = s - m * 60;
+    return `${m}:${sec.toFixed(dec).padStart(dec ? dec + 3 : 2, "0")}`;
+  };
+
+  document.documentElement.classList.add("js");
+  const year = $("#year");
+  if (year) year.textContent = String(new Date().getFullYear());
+
+  /* ---------------------------------------------------------------- header */
+  const header = $("#site-header");
+  const menuToggle = $(".menu-toggle");
+  const mobileNav = $("#mobile-nav");
+  const updateHeader = () => header?.classList.toggle("is-scrolled", window.scrollY > 14);
+  updateHeader();
+  window.addEventListener("scroll", updateHeader, { passive: true });
+
+  menuToggle?.addEventListener("click", () => {
+    const open = menuToggle.getAttribute("aria-expanded") === "true";
+    menuToggle.setAttribute("aria-expanded", String(!open));
+    mobileNav?.classList.toggle("is-open", !open);
+  });
+  $$("#mobile-nav a").forEach((a) => a.addEventListener("click", () => {
+    menuToggle?.setAttribute("aria-expanded", "false");
+    mobileNav?.classList.remove("is-open");
+  }));
+
+  /* ---------------------------------------------------------------- reveal */
+  const revealEls = $$("[data-reveal]");
+  if ("IntersectionObserver" in window) {
+    const observer = new IntersectionObserver((entries) => {
+      entries.forEach((entry) => {
+        if (!entry.isIntersecting) return;
+        const el = entry.target;
+        const delay = Number(el.dataset.delay || 0);
+        window.setTimeout(() => el.classList.add("is-visible"), delay);
+        observer.unobserve(el);
+      });
+    }, { threshold: 0.1, rootMargin: "0px 0px -40px" });
+    revealEls.forEach((el) => observer.observe(el));
+  } else {
+    revealEls.forEach((el) => el.classList.add("is-visible"));
+  }
+
+  /* ---------------------------------------------------------------- docs tabs */
+  $$(".docs-tab").forEach((tab) => {
+    tab.addEventListener("click", () => {
+      const name = tab.dataset.tab;
+      $$(".docs-tab").forEach((t) => {
+        const active = t === tab;
+        t.classList.toggle("is-active", active);
+        t.setAttribute("aria-selected", String(active));
+      });
+      $$(".docs-code").forEach((panel) => panel.classList.toggle("is-active", panel.dataset.panel === name));
+    });
+  });
+
+  const writeClipboard = async (text, button) => {
+    try {
+      await navigator.clipboard.writeText(text);
+    } catch {
+      const area = document.createElement("textarea");
+      area.value = text;
+      area.style.cssText = "position:fixed;opacity:0";
+      document.body.appendChild(area);
+      area.select();
+      document.execCommand("copy");
+      area.remove();
+    }
+    if (button) {
+      const old = button.textContent;
+      button.textContent = "copied";
+      window.setTimeout(() => { button.textContent = old; }, 1200);
+    }
+  };
+
+  $("[data-copy-active]")?.addEventListener("click", (event) => {
+    const panel = $(".docs-code.is-active");
+    writeClipboard(panel?.textContent.trim() || "", event.currentTarget);
+  });
+
+  /* ---------------------------------------------------------------- comparison */
+  const cmpSource = $("#cmp-source");
+  const cmpRender = $("#cmp-render");
+  const cmpPlay = $("#cmp-play");
+  const cmpRange = $("#cmp-range");
+  const cmpTime = $("#cmp-time");
+  let cmpPlaying = false;
+
+  const setCompareButton = () => cmpPlay?.classList.toggle("is-playing", cmpPlaying);
+
+  const playComparison = async () => {
+    if (!cmpRender || !cmpSource) return;
+    cmpPlaying = true;
+    setCompareButton();
+    try {
+      await Promise.all([cmpRender.play(), cmpSource.play()]);
+    } catch {
+      cmpPlaying = false;
+      setCompareButton();
+    }
+  };
+  const pauseComparison = () => {
+    cmpPlaying = false;
+    setCompareButton();
+    cmpRender?.pause();
+    cmpSource?.pause();
+  };
+  const toggleComparison = () => (cmpPlaying ? pauseComparison() : playComparison());
+
+  cmpPlay?.addEventListener("click", toggleComparison);
+  $$("[data-compare-toggle]").forEach((btn) => btn.addEventListener("click", toggleComparison));
+
+  cmpRender?.addEventListener("timeupdate", () => {
+    if (!cmpRender.duration) return;
+    const pct = (cmpRender.currentTime / cmpRender.duration) * 100;
+    if (cmpRange) cmpRange.value = String(pct);
+    if (cmpTime) cmpTime.textContent = `${fmtTime(cmpRender.currentTime)} / ${fmtTime(cmpRender.duration)}`;
+  });
+  cmpRender?.addEventListener("loadedmetadata", () => {
+    if (cmpTime) cmpTime.textContent = `${fmtTime(0)} / ${fmtTime(cmpRender.duration)}`;
+  });
+  cmpRange?.addEventListener("input", () => {
+    const pct = Number(cmpRange.value) / 100;
+    if (cmpRender?.duration) cmpRender.currentTime = pct * cmpRender.duration;
+    if (cmpSource?.duration) cmpSource.currentTime = (pct * cmpRender.duration) % cmpSource.duration;
+  });
+  cmpRender?.addEventListener("click", toggleComparison);
+  cmpSource?.addEventListener("click", toggleComparison);
+
+  if ("IntersectionObserver" in window && cmpRender) {
+    const cmpObserver = new IntersectionObserver((entries) => {
+      entries.forEach((entry) => {
+        if (!entry.isIntersecting && cmpPlaying) pauseComparison();
+      });
+    }, { threshold: 0.08 });
+    const card = $(".compare-card");
+    if (card) cmpObserver.observe(card);
+  }
+
+  /* ---------------------------------------------------------------- download metadata */
+  (async () => {
+    try {
+      const res = await fetch("tved.c", { cache: "no-store" });
+      if (!res.ok) return;
+      const buf = await res.arrayBuffer();
+      const sizeEl = $("#file-size");
+      if (sizeEl) sizeEl.textContent = `${(buf.byteLength / 1024).toFixed(0)} KB`;
+      if (window.crypto?.subtle) {
+        const digest = await crypto.subtle.digest("SHA-256", buf);
+        const hex = Array.from(new Uint8Array(digest)).map((b) => b.toString(16).padStart(2, "0")).join("");
+        const hashEl = $("#file-hash");
+        if (hashEl) hashEl.textContent = `${hex.slice(0, 16)}…`;
+      }
+    } catch { /* local file:// fallback */ }
+  })();
+
+  /* ---------------------------------------------------------------- effect compare cards */
+  $$("[data-effect-compare]").forEach((el) => {
+    const move = (event) => {
+      const rect = el.getBoundingClientRect();
+      const pct = clamp(((event.clientX - rect.left) / rect.width) * 100, 4, 96);
+      el.style.setProperty("--split", `${pct}%`);
+    };
+    el.addEventListener("pointermove", (event) => {
+      if (event.pointerType === "mouse" || event.pressure > 0) move(event);
+    });
+    el.addEventListener("pointerdown", (event) => {
+      el.setPointerCapture?.(event.pointerId);
+      move(event);
+    });
+  });
+
+  /* ================================================================
+     BROWSER LAB
+     ================================================================ */
+
+  const PRESETS = {
+    newblue: `# tved browser lab — edit freely
+size 640x360
+fps 30
+length 8
+
+media demo assets/demo-source.jpg
+
+color 1 0 8 #07080b
+video 2 0 8 demo x=0 y=0 w=640 h=360 fx="fisheye:0.48,0.5,0.5" fx="duochrome:0.95,0.4,0.08,0.08,0.28,0.95,1" fx="aeghost:0.55,0.018,1,0.5,0.2"`,
+    clean: `# clean pass-through
+size 640x360
+fps 30
+length 8
+
+media demo assets/demo-source.jpg
+
+color 1 0 8 #07080b
+video 2 0 8 demo x=0 y=0 w=640 h=360`,
+    film: `# film grade
+size 640x360
+fps 30
+length 8
+
+media demo assets/demo-source.jpg
+
+color 1 0 8 #07080b
+video 2 0 8 demo x=0 y=0 w=640 h=360 fx="levels:0,0.02,0.98,0.01,1,1.12" fx="film:2" fx="vignette:0.5,0.85,0.6,0.5,0.5"`,
+    pixel: `# pixel / duotone rack
+size 640x360
+fps 30
+length 8
+
+media demo assets/demo-source.jpg
+
+color 1 0 8 #07080b
+video 2 0 8 demo x=0 y=0 w=640 h=360 fx="pixelate:7" fx="duochrome:0.95,0.26,0.06,0.06,0.3,0.95,1"`,
+    scan: `# scan / glow
+size 640x360
+fps 30
+length 8
+
+media demo assets/demo-source.jpg
+
+color 1 0 8 #07080b
+video 2 0 8 demo x=0 y=0 w=640 h=360 fx="wiggle:34,0.75,0.5" fx="glowpro:0.12,0.65,0,1,0.56,0.2,1" fx="vignette:0.42,1.1,0.6,0.5,0.5"`,
+    lines: `# chalk line art
+size 640x360
+fps 30
+length 8
+
+media demo assets/demo-source.jpg
+
+color 1 0 8 #050506
+video 2 0 8 demo x=0 y=0 w=640 h=360 fx="linedraw:0,1,0.84,0.62,0.7"`
+  };
+
+  const labSource = $("#lab-source");
+  const labLines = $("#lab-lines");
+  const labCanvas = $("#lab-canvas");
+  const labCtx = labCanvas?.getContext("2d", { willReadFrequently: true });
+  const labStatus = $("#lab-status-text");
+  const labEditorMeta = $("#lab-editor-meta");
+  const labResolution = $("#lab-resolution");
+  const labTime = $("#lab-time");
+  const labRange = $("#lab-range");
+  const labPlay = $("#lab-play");
+  const labPlayhead = () => $("#lab-playhead");
+  const labTimeline = $("#lab-timeline");
+  const labEffectCount = $("#lab-effect-count");
+  const labDrop = $("#lab-drop");
+
+  const source = {
+    kind: "demo",
+    image: null,
+    video: null,
+    ready: false,
+    objectUrl: null
+  };
+
+  const state = {
+    project: null,
+    time: 0,
+    playing: true,
+    lastTs: 0,
+    dirty: true,
+    previewW: 560,
+    previewH: 315
+  };
+
+  const scratch = document.createElement("canvas");
+  const scratchCtx = scratch.getContext("2d", { willReadFrequently: true });
+
+  function parseColor(value, fallback = [255, 122, 24]) {
+    if (!value) return fallback;
+    let v = String(value).trim();
+    if (v[0] !== "#") {
+      const named = { black: "#000000", white: "#ffffff", red: "#ff0000", orange: "#ff7a18", yellow: "#ffff00", green: "#00ff00", blue: "#0000ff", grey: "#808080", gray: "#808080" };
+      v = named[v.toLowerCase()] || v;
+    }
+    if (v[0] !== "#") return fallback;
+    let h = v.slice(1);
+    if (h.length === 3) h = h.split("").map((c) => c + c).join("");
+    if (h.length !== 6 && h.length !== 8) return fallback;
+    return [parseInt(h.slice(0, 2), 16), parseInt(h.slice(2, 4), 16), parseInt(h.slice(4, 6), 16)];
+  }
+
+  function stripComment(line) {
+    let quote = null;
+    for (let i = 0; i < line.length; i++) {
+      const ch = line[i];
+      if (quote) {
+        if (ch === quote && line[i - 1] !== "\\") quote = null;
+        continue;
+      }
+      if (ch === '"' || ch === "'") { quote = ch; continue; }
+      if (ch === "#" && (i === 0 || /\s/.test(line[i - 1]))) {
+        const rest = line.slice(i + 1);
+        if (/^[0-9a-fA-F]{3,8}(?:\s|$)/.test(rest)) continue;
+        return line.slice(0, i);
+      }
+    }
+    return line;
+  }
+
+  function tokenize(line) {
+    const out = [];
+    let cur = "";
+    let quote = null;
+    for (let i = 0; i < line.length; i++) {
+      const ch = line[i];
+      if (quote) {
+        if (ch === quote && line[i - 1] !== "\\") { quote = null; continue; }
+        cur += ch;
+        continue;
+      }
+      if (ch === '"' || ch === "'") { quote = ch; continue; }
+      if (/\s/.test(ch)) {
+        if (cur) { out.push(cur); cur = ""; }
+        continue;
+      }
+      cur += ch;
+    }
+    if (cur) out.push(cur);
+    return out;
+  }
+
+  function parseEffect(spec) {
+    const colon = spec.indexOf(":");
+    const name = (colon < 0 ? spec : spec.slice(0, colon)).trim().toLowerCase();
+    const raw = colon < 0 ? "" : spec.slice(colon + 1);
+    const params = raw ? raw.split(",").map((v) => Number.parseFloat(v)).filter((v) => Number.isFinite(v)) : [];
+    return { name, params };
+  }
+
+  function parseProject(text) {
+    const project = {
+      width: 640, height: 360, fps: 30, length: 8,
+      clips: [], media: new Map(), outputfx: [], errors: []
+    };
+    const rawLines = text.split(/\r?\n/);
+    for (let ln = 0; ln < rawLines.length; ln++) {
+      const clean = stripComment(rawLines[ln]).trim();
+      if (!clean) continue;
+      const tokens = tokenize(clean);
+      if (!tokens.length) continue;
+      const key = tokens[0].toLowerCase();
+      if (key === "size") {
+        const m = (tokens[1] || "").match(/^(\d+)x(\d+)$/i);
+        if (m) { project.width = Number(m[1]); project.height = Number(m[2]); }
+      } else if (key === "fps") {
+        const v = Number.parseFloat(tokens[1]);
+        if (Number.isFinite(v) && v > 0) project.fps = v;
+      } else if (key === "length") {
+        const v = Number.parseFloat(tokens[1]);
+        if (Number.isFinite(v) && v > 0) project.length = v;
+      } else if (key === "media") {
+        if (tokens[1]) project.media.set(tokens[1], tokens.slice(2).join(" ") || tokens[1]);
+      } else if (key === "outputfx") {
+        const spec = tokens.slice(1).join(" ");
+        if (spec) project.outputfx.push(parseEffect(spec));
+      } else if (key === "video" || key === "color" || key === "text" || key === "audio") {
+        const track = Number.parseInt(tokens[1], 10);
+        const start = Number.parseFloat(tokens[2]);
+        const len = Number.parseFloat(tokens[3]);
+        if (!Number.isFinite(track) || !Number.isFinite(start) || !Number.isFinite(len)) continue;
+        const clip = {
+          type: key, track, start, length: len,
+          name: tokens[4] || "",
+          text: key === "text" ? (tokens[4] || "") : "",
+          color: key === "color" ? (tokens[4] || "#ff7a18") : "#ff7a18",
+          fx: [],
+          opts: {}
+        };
+        let startAt = 5;
+        if (key === "text") startAt = 5;
+        if (key === "color") startAt = 5;
+        for (let i = startAt; i < tokens.length; i++) {
+          const tok = tokens[i];
+          const eq = tok.indexOf("=");
+          if (eq < 0) continue;
+          const k = tok.slice(0, eq).toLowerCase();
+          const v = tok.slice(eq + 1);
+          if (k === "fx") {
+            clip.fx.push(parseEffect(v));
+          } else if (k === "hue" || k === "sat" || k === "invert" || k === "brightness" || k === "contrast") {
+            clip.fx.push({ name: k, params: [Number.parseFloat(v) || 0] });
+          } else {
+            clip.opts[k] = v;
+          }
+        }
+        // text/image shorthand options that appear without "=" are ignored.
+        if (key === "audio") continue;
+        project.clips.push(clip);
+      }
+    }
+    const maxEnd = project.clips.reduce((m, c) => Math.max(m, c.start + c.length), 0);
+    if (!Number.isFinite(project.length) || project.length < maxEnd) project.length = Math.max(project.length, maxEnd, 1);
+    project.clips.sort((a, b) => a.track - b.track || a.start - b.start);
+    return project;
+  }
+
+  function updateLineNumbers() {
+    if (!labSource || !labLines) return;
+    const count = labSource.value.split("\n").length;
+    let text = "";
+    for (let i = 1; i <= count; i++) text += i + "\n";
+    if (labLines.textContent !== text) labLines.textContent = text;
+    labLines.scrollTop = labSource.scrollTop;
+  }
+
+  function updateEditorMeta() {
+    const p = state.project;
+    if (!p) return;
+    const fx = p.clips.reduce((n, c) => n + c.fx.length, 0);
+    if (labEditorMeta) labEditorMeta.textContent = `${p.width}×${p.height} · ${p.fps} fps · ${p.length.toFixed(1)} s`;
+    if (labResolution) labResolution.textContent = `${p.width}×${p.height} · preview ${state.previewW}×${state.previewH}`;
+    if (labEffectCount) labEffectCount.textContent = `${fx} effect${fx === 1 ? "" : "s"}`;
+    if (labStatus) labStatus.textContent = `project parsed · ${p.clips.length} clip${p.clips.length === 1 ? "" : "s"}`;
+    if (labRange) {
+      labRange.max = String(p.length);
+      if (Number(labRange.value) > p.length) labRange.value = String(p.length);
+    }
+  }
+
+  function rebuildTimeline() {
+    if (!labTimeline || !state.project) return;
+    const p = state.project;
+    const old = labTimeline.querySelector(".lab-playhead");
+    const playheadLeft = old ? old.style.left : "0%";
+    labTimeline.innerHTML = "";
+    const tracks = new Map();
+    p.clips.forEach((c) => {
+      const key = `${c.type}:${c.track}`;
+      if (!tracks.has(key)) tracks.set(key, tracks.size);
+      const idx = tracks.get(key);
+      const el = document.createElement("div");
+      el.className = `tl-clip ${c.type}`;
+      el.style.setProperty("--x", `${(c.start / p.length) * 100}%`);
+      el.style.setProperty("--w", `${Math.max(0.4, (c.length / p.length) * 100)}%`);
+      el.style.setProperty("--top", `${3 + (idx % 4) * 8}px`);
+      labTimeline.appendChild(el);
+    });
+    const playhead = document.createElement("div");
+    playhead.className = "lab-playhead";
+    playhead.id = "lab-playhead";
+    playhead.style.left = playheadLeft;
+    labTimeline.appendChild(playhead);
+  }
+
+  function setProjectFromText(text, { resetTime = false } = {}) {
+    try {
+      const parsed = parseProject(text);
+      if (!parsed.clips.length) throw new Error("no clips found");
+      state.project = parsed;
+      state.previewW = Math.max(320, Math.min(640, parsed.width));
+      state.previewH = Math.round(state.previewW * parsed.height / parsed.width);
+      labCanvas.width = state.previewW;
+      labCanvas.height = state.previewH;
+      if (resetTime || state.time > parsed.length) state.time = 0;
+      updateEditorMeta();
+      rebuildTimeline();
+      state.dirty = true;
+      return true;
+    } catch (err) {
+      if (labStatus) labStatus.textContent = `parse error: ${err.message}`;
+      return false;
+    }
+  }
+
+  function makeCanvas(w, h) {
+    const c = document.createElement("canvas");
+    c.width = w;
+    c.height = h;
+    return c;
+  }
+
+  function resetScratch(w, h) {
+    if (scratch.width !== w) scratch.width = w;
+    if (scratch.height !== h) scratch.height = h;
+  }
+
+  function drawProcedural(ctx, time, w, h) {
+    const t = time;
+    const grad = ctx.createLinearGradient(0, 0, w, h);
+    grad.addColorStop(0, "#090a10");
+    grad.addColorStop(0.5, "#150d09");
+    grad.addColorStop(1, "#07080c");
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, w, h);
+    // grid
+    ctx.strokeStyle = "rgba(255,255,255,.06)";
+    ctx.lineWidth = 1;
+    for (let x = 0; x < w; x += Math.max(24, w / 20)) {
+      ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, h); ctx.stroke();
+    }
+    for (let y = 0; y < h; y += Math.max(24, h / 14)) {
+      ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(w, y); ctx.stroke();
+    }
+    // moving glow and rings
+    const cx = w * 0.68 + Math.sin(t * 0.4) * w * 0.08;
+    const cy = h * 0.5 + Math.cos(t * 0.31) * h * 0.08;
+    const rg = ctx.createRadialGradient(cx, cy, 0, cx, cy, w * 0.46);
+    rg.addColorStop(0, "rgba(255,122,24,.26)");
+    rg.addColorStop(0.38, "rgba(255,122,24,.06)");
+    rg.addColorStop(1, "rgba(255,122,24,0)");
+    ctx.fillStyle = rg;
+    ctx.fillRect(0, 0, w, h);
+    for (let i = 0; i < 3; i++) {
+      ctx.strokeStyle = `rgba(255,195,90,${0.08 - i * 0.015})`;
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.arc(cx, cy, (w * 0.13) + i * (w * 0.055) + Math.sin(t + i) * 4, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+    // wordmark
+    ctx.fillStyle = "#f3efe6";
+    ctx.font = `700 ${Math.round(w * 0.135)}px "Space Grotesk", sans-serif`;
+    ctx.textBaseline = "middle";
+    ctx.fillText("tved", w * 0.08, h * 0.46);
+    ctx.fillStyle = "#ff9b45";
+    ctx.font = `600 ${Math.round(w * 0.026)}px "JetBrains Mono", monospace`;
+    ctx.fillText("BROWSER LAB / CANVAS PREVIEW", w * 0.085, h * 0.62);
+    ctx.fillStyle = "rgba(255,255,255,.16)";
+    ctx.font = `500 ${Math.round(w * 0.018)}px "JetBrains Mono", monospace`;
+    ctx.fillText("single-file C video editor", w * 0.085, h * 0.69);
+  }
+
+  function drawSourceInto(ctx, clip, time, filter) {
+    const w = ctx.canvas.width;
+    const h = ctx.canvas.height;
+    const p = state.project;
+    const scale = w / p.width;
+    const x = Number.parseFloat(clip.opts.x ?? 0) * scale;
+    const y = Number.parseFloat(clip.opts.y ?? 0) * scale;
+    const cw = Number.parseFloat(clip.opts.w ?? p.width) * scale;
+    const ch = Number.parseFloat(clip.opts.h ?? p.height) * scale;
+
+    ctx.save();
+    ctx.filter = filter || "none";
+    ctx.beginPath();
+    ctx.rect(x, y, cw, ch);
+    ctx.clip();
+
+    const flip = (clip.opts.flip || "").toLowerCase();
+    const flipH = flip.includes("h");
+    const flipV = flip.includes("v");
+
+    if (!source.ready) {
+      drawProcedural(ctx, time, w, h);
+      ctx.restore();
+      return;
+    }
+
+    const media = source.video || source.image;
+    const iw = source.kind === "video" ? (source.video?.videoWidth || 16) : (source.image?.naturalWidth || 16);
+    const ih = source.kind === "video" ? (source.video?.videoHeight || 9) : (source.image?.naturalHeight || 9);
+    const cover = Math.max(cw / iw, ch / ih);
+    let sw = cw / cover;
+    let sh = ch / cover;
+
+    // Pan/Crop: win = centreX, centreY, width, height in source pixels
+    if (clip.opts.win) {
+      const win = String(clip.opts.win).split(",").map(Number);
+      if (win.length >= 4 && win.every(Number.isFinite) && win[2] > 0 && win[3] > 0) {
+        sw = win[2];
+        sh = win[3];
+      }
+    }
+
+    let sx = (iw - sw) / 2;
+    let sy = (ih - sh) / 2;
+    if (clip.opts.win) {
+      const win = String(clip.opts.win).split(",").map(Number);
+      if (win.length >= 2) { sx = win[0] - sw / 2; sy = win[1] - sh / 2; }
+    }
+
+    // gentle Ken Burns for still images so the preview has life
+    let zoom = 1;
+    if (source.kind !== "video") {
+      const local = time - clip.start;
+      zoom = 1 + Math.sin(local * 0.38 + 0.4) * 0.012;
+    }
+    sx += (sw - sw / zoom) / 2;
+    sy += (sh - sh / zoom) / 2;
+    sw /= zoom;
+    sh /= zoom;
+
+    ctx.translate(x + (flipH ? cw : 0), y + (flipV ? ch : 0));
+    ctx.scale(flipH ? -1 : 1, flipV ? -1 : 1);
+    try {
+      ctx.drawImage(media, sx, sy, sw, sh, 0, 0, cw, ch);
+    } catch {
+      drawProcedural(ctx, time, w, h);
+    }
+    ctx.restore();
+  }
+
+  function buildFilter(fxList) {
+    const parts = [];
+    for (const fx of fxList) {
+      const [a = 0, b = 1, c = 1] = fx.params;
+      switch (fx.name) {
+        case "invert": parts.push(`invert(${clamp(a || 1, 0, 1)})`); break;
+        case "gray": case "bw": case "blackandwhite": parts.push(`grayscale(${clamp(a || 1, 0, 1)})`); break;
+        case "sepia": parts.push(`sepia(${clamp(a || 1, 0, 1)})`); break;
+        case "hue": parts.push(`hue-rotate(${a}deg)`); break;
+        case "hsl": parts.push(`hue-rotate(${a}deg) saturate(${Math.max(0, b)})`); break;
+        case "sat": parts.push(`saturate(${Math.max(0, a)})`); break;
+        case "bricon": parts.push(`brightness(${clamp(1 + a, 0, 3)}) contrast(${clamp(1 + b, 0, 3)})`); break;
+        case "brightness": parts.push(`brightness(${Math.max(0, 1 + a / 100)})`); break;
+        case "contrast": parts.push(`contrast(${Math.max(0, 1 + a / 100)})`); break;
+        case "blur": case "gblur": case "gaussianblur": parts.push(`blur(${clamp(a, 0, 40)}px)`); break;
+        case "film": parts.push("contrast(1.08) saturate(0.88) sepia(0.12)"); break;
+      }
+    }
+    return parts.join(" ") || "none";
+  }
+
+  function getPixels(canvas) {
+    const ctx = canvas.getContext("2d", { willReadFrequently: true });
+    return ctx.getImageData(0, 0, canvas.width, canvas.height);
+  }
+
+  function pixelMap(canvas, fn) {
+    const img = getPixels(canvas);
+    fn(img.data, canvas.width, canvas.height);
+    const out = makeCanvas(canvas.width, canvas.height);
+    out.getContext("2d").putImageData(img, 0, 0);
+    return out;
+  }
+
+  function warpFisheye(canvas, fx) {
+    const amount = clamp(fx.params[0] ?? 0.5, -1, 1);
+    if (Math.abs(amount) < 0.001) return canvas;
+    const w = canvas.width, h = canvas.height;
+    const src = getPixels(canvas).data;
+    const out = makeCanvas(w, h);
+    const octx = out.getContext("2d");
+    const img = octx.createImageData(w, h);
+    const dst = img.data;
+    const cx = (fx.params[1] ?? 0.5) * w;
+    const cy = (fx.params[2] ?? 0.5) * h;
+    const maxR = Math.hypot(Math.max(cx, w - cx), Math.max(cy, h - cy));
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const dx = x - cx, dy = y - cy;
+        const r = Math.hypot(dx, dy) / maxR;
+        const f = 1 - amount * 0.72 * (1 - r * r);
+        const sx = clamp(Math.round(cx + dx * f), 0, w - 1);
+        const sy = clamp(Math.round(cy + dy * f), 0, h - 1);
+        const si = (sy * w + sx) * 4;
+        const di = (y * w + x) * 4;
+        dst[di] = src[si]; dst[di + 1] = src[si + 1]; dst[di + 2] = src[si + 2]; dst[di + 3] = src[si + 3];
+      }
+    }
+    octx.putImageData(img, 0, 0);
+    return out;
+  }
+
+  function applyLevels(canvas, fx) {
+    const channel = Math.round(fx.params[0] || 0);
+    const lo = clamp(fx.params[1] ?? 0, 0, 1);
+    const hi = clamp(fx.params[2] ?? 1, 0, 1);
+    const outLo = clamp(fx.params[3] ?? 0, 0, 1);
+    const outHi = clamp(fx.params[4] ?? 1, 0, 1);
+    const gamma = Math.max(0.01, fx.params[5] ?? 1);
+    const range = Math.max(1e-5, hi - lo);
+    const lut = new Uint8ClampedArray(256);
+    for (let i = 0; i < 256; i++) {
+      const v = clamp((i / 255 - lo) / range, 0, 1);
+      lut[i] = Math.round((outLo + Math.pow(v, 1 / gamma) * (outHi - outLo)) * 255);
+    }
+    return pixelMap(canvas, (data) => {
+      for (let i = 0; i < data.length; i += 4) {
+        if (channel === 0 || channel === 1) data[i] = lut[data[i]];
+        if (channel === 0 || channel === 2) data[i + 1] = lut[data[i + 1]];
+        if (channel === 0 || channel === 3) data[i + 2] = lut[data[i + 2]];
+      }
+    });
+  }
+
+  function applyDuochrome(canvas, fx) {
+    const c0 = [0, 0, 0], c1 = [255, 255, 255];
+    const a = fx.params;
+    if (a.length >= 6) {
+      for (let i = 0; i < 3; i++) { c0[i] = clamp(a[i], 0, 1) * 255; c1[i] = clamp(a[i + 3], 0, 1) * 255; }
+    }
+    const mix = clamp(a[6] ?? 1, 0, 1);
+    return pixelMap(canvas, (data) => {
+      for (let i = 0; i < data.length; i += 4) {
+        const lum = (0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2]) / 255;
+        const r = c0[0] + (c1[0] - c0[0]) * lum;
+        const g = c0[1] + (c1[1] - c0[1]) * lum;
+        const b = c0[2] + (c1[2] - c0[2]) * lum;
+        data[i] = data[i] * (1 - mix) + r * mix;
+        data[i + 1] = data[i + 1] * (1 - mix) + g * mix;
+        data[i + 2] = data[i + 2] * (1 - mix) + b * mix;
+      }
+    });
+  }
+
+  function applyChroma(canvas, fx) {
+    const p = fx.params;
+    const kr = clamp(p[0] ?? 0.16, 0, 1), kg = clamp(p[1] ?? 0.956, 0, 1), kb = clamp(p[2] ?? 0.094, 0, 1);
+    const low = clamp(p[3] ?? 0.1, 0, 1), high = clamp(p[4] ?? 0.9, 0, 1);
+    const showMask = Boolean(p[6]);
+    return pixelMap(canvas, (data) => {
+      for (let i = 0; i < data.length; i += 4) {
+        const r = data[i] / 255, g = data[i + 1] / 255, b = data[i + 2] / 255;
+        const d = Math.sqrt((r - kr) ** 2 + (g - kg) ** 2 + (b - kb) ** 2);
+        const a = clamp((d - low) / Math.max(1e-5, high - low), 0, 1);
+        if (showMask) {
+          data[i] = data[i + 1] = data[i + 2] = a * 255;
+        }
+        data[i + 3] = Math.round(a * data[i + 3]);
+      }
+    });
+  }
+
+  function applyLineDraw(canvas, fx) {
+    const mode = Math.round(fx.params[0] || 0);
+    const strength = clamp(fx.params[4] ?? 0.65, 0.02, 1);
+    const tint = [clamp(fx.params[1] ?? 1, 0, 1), clamp(fx.params[2] ?? 0.85, 0, 1), clamp(fx.params[3] ?? 0.65, 0, 1)];
+    const w = canvas.width, h = canvas.height;
+    const src = getPixels(canvas).data;
+    const out = makeCanvas(w, h);
+    const octx = out.getContext("2d");
+    const img = octx.createImageData(w, h);
+    const dst = img.data;
+    const lumAt = (x, y) => {
+      x = clamp(x, 0, w - 1); y = clamp(y, 0, h - 1);
+      const i = (y * w + x) * 4;
+      return 0.299 * src[i] + 0.587 * src[i + 1] + 0.114 * src[i + 2];
+    };
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const gx = -lumAt(x - 1, y - 1) - 2 * lumAt(x - 1, y) - lumAt(x - 1, y + 1)
+          + lumAt(x + 1, y - 1) + 2 * lumAt(x + 1, y) + lumAt(x + 1, y + 1);
+        const gy = -lumAt(x - 1, y - 1) - 2 * lumAt(x, y - 1) - lumAt(x + 1, y - 1)
+          + lumAt(x - 1, y + 1) + 2 * lumAt(x, y + 1) + lumAt(x + 1, y + 1);
+        const edge = clamp(Math.hypot(gx, gy) * strength * 0.9, 0, 255);
+        const i = (y * w + x) * 4;
+        if (mode === 1) {
+          const v = 255 - edge;
+          dst[i] = dst[i + 1] = dst[i + 2] = v;
+        } else {
+          dst[i] = edge * tint[0];
+          dst[i + 1] = edge * tint[1];
+          dst[i + 2] = edge * tint[2];
+        }
+        dst[i + 3] = 255;
+      }
+    }
+    octx.putImageData(img, 0, 0);
+    return out;
+  }
+
+  function applyPixelate(canvas, fx) {
+    const block = Math.max(1, Math.round(fx.params[0] ?? 8));
+    const w = canvas.width, h = canvas.height;
+    const sw = Math.max(1, Math.round(w / block)), sh = Math.max(1, Math.round(h / block));
+    const small = makeCanvas(sw, sh);
+    const sctx = small.getContext("2d");
+    sctx.imageSmoothingEnabled = false;
+    sctx.drawImage(canvas, 0, 0, sw, sh);
+    const out = makeCanvas(w, h);
+    const octx = out.getContext("2d");
+    octx.imageSmoothingEnabled = false;
+    octx.drawImage(small, 0, 0, w, h);
+    return out;
+  }
+
+  function applyMirror(canvas, fx) {
+    const mode = Math.round(fx.params[0] ?? 1);
+    const w = canvas.width, h = canvas.height;
+    const out = makeCanvas(w, h);
+    const ctx = out.getContext("2d");
+    ctx.drawImage(canvas, 0, 0);
+    ctx.save();
+    if (mode === 1 || mode === 3) {
+      ctx.translate(w, 0);
+      ctx.scale(-1, 1);
+      ctx.drawImage(canvas, 0, 0, Math.ceil(w / 2), h, 0, 0, Math.ceil(w / 2), h);
+    }
+    if (mode === 4 || mode === 3) {
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.translate(0, h);
+      ctx.scale(1, -1);
+      ctx.drawImage(canvas, 0, 0, w, Math.ceil(h / 2), 0, 0, w, Math.ceil(h / 2));
+    }
+    ctx.restore();
+    return out;
+  }
+
+  function applyBlurComposite(canvas, radius, amount) {
+    if (amount <= 0) return canvas;
+    const w = canvas.width, h = canvas.height;
+    const blurred = makeCanvas(w, h);
+    const bctx = blurred.getContext("2d");
+    bctx.filter = `blur(${Math.max(0.5, radius)}px)`;
+    bctx.drawImage(canvas, 0, 0);
+    const out = makeCanvas(w, h);
+    const octx = out.getContext("2d");
+    octx.drawImage(canvas, 0, 0);
+    octx.globalCompositeOperation = "screen";
+    octx.globalAlpha = clamp(amount, 0, 1);
+    octx.drawImage(blurred, 0, 0);
+    octx.globalCompositeOperation = "source-over";
+    octx.globalAlpha = 1;
+    return out;
+  }
+
+  function applyWiggle(canvas, fx, time) {
+    const amount = clamp(fx.params[0] ?? 20, 0, 100) / 100;
+    if (amount <= 0) return canvas;
+    const freq = clamp(fx.params[1] ?? 1, 0.05, 50);
+    const speed = clamp(fx.params[2] ?? 0.5, 0, 20);
+    const w = canvas.width, h = canvas.height;
+    const out = makeCanvas(w, h);
+    const ctx = out.getContext("2d");
+    const strip = Math.max(2, Math.round(h / 90));
+    for (let y = 0; y < h; y += strip) {
+      const dx = Math.sin((y / h) * Math.PI * 2 * freq + time * speed * Math.PI * 2) * amount * w * 0.12;
+      ctx.drawImage(canvas, 0, y, w, strip, dx, y, w, strip);
+    }
+    return out;
+  }
+
+  function applyVignette(canvas, fx) {
+    const strength = clamp(fx.params[0] ?? 0.5, 0, 1);
+    if (strength <= 0) return canvas;
+    const radius = clamp(fx.params[1] ?? 0.9, 0, 2);
+    const cx = clamp(fx.params[3] ?? 0.5, 0, 1) * canvas.width;
+    const cy = clamp(fx.params[4] ?? 0.5, 0, 1) * canvas.height;
+    const out = makeCanvas(canvas.width, canvas.height);
+    const ctx = out.getContext("2d");
+    ctx.drawImage(canvas, 0, 0);
+    const maxR = Math.hypot(Math.max(cx, canvas.width - cx), Math.max(cy, canvas.height - cy));
+    const grad = ctx.createRadialGradient(cx, cy, maxR * 0.12 * radius, cx, cy, maxR * Math.max(0.2, radius));
+    grad.addColorStop(0, "rgba(0,0,0,0)");
+    grad.addColorStop(1, `rgba(0,0,0,${strength})`);
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    return out;
+  }
+
+  function applyFilm(canvas, fx, time) {
+    const id = Math.round(fx.params[0] ?? 0);
+    const out = makeCanvas(canvas.width, canvas.height);
+    const ctx = out.getContext("2d");
+    ctx.drawImage(canvas, 0, 0);
+    const overlay = ctx.createLinearGradient(0, 0, canvas.width, canvas.height);
+    if (id === 2) {
+      overlay.addColorStop(0, "rgba(90,44,10,.20)");
+      overlay.addColorStop(1, "rgba(10,16,32,.20)");
+    } else if (id === 3) {
+      overlay.addColorStop(0, "rgba(80,100,255,.18)");
+      overlay.addColorStop(1, "rgba(255,80,180,.10)");
+    } else {
+      overlay.addColorStop(0, "rgba(255,170,80,.10)");
+      overlay.addColorStop(1, "rgba(30,40,80,.10)");
+    }
+    ctx.fillStyle = overlay;
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    return applyVignette(out, { params: [0.3, 1.05, 0.6, 0.5, 0.5] });
+  }
+
+  function applyTV(canvas, fx, time) {
+    const out = makeCanvas(canvas.width, canvas.height);
+    const ctx = out.getContext("2d");
+    ctx.drawImage(canvas, 0, 0);
+    ctx.fillStyle = "rgba(0,0,0,.14)";
+    for (let y = 0; y < canvas.height; y += 3) ctx.fillRect(0, y, canvas.width, 1);
+    const shift = Math.sin(time * 8) * 1.5;
+    ctx.strokeStyle = "rgba(255,255,255,.08)";
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(0, canvas.height * 0.3 + shift);
+    ctx.lineTo(canvas.width, canvas.height * 0.3 + shift);
+    ctx.stroke();
+    return out;
+  }
+
+  function applyFx(canvas, fx, time) {
+    switch (fx.name) {
+      case "levels": return applyLevels(canvas, fx);
+      case "duochrome": return applyDuochrome(canvas, fx);
+      case "chromakey": case "chromakeyer": return applyChroma(canvas, fx);
+      case "fisheye": return warpFisheye(canvas, fx);
+      case "linedraw": case "linedrawing": return applyLineDraw(canvas, fx);
+      case "pixelate": return applyPixelate(canvas, fx);
+      case "mirror": return applyMirror(canvas, fx);
+      case "aeghost": return applyBlurComposite(canvas, (fx.params[1] ?? 0.03) * canvas.width * 0.55, fx.params[0] ?? 0.6);
+      case "glowpro": case "glow": return applyBlurComposite(canvas, (fx.params[0] ?? 0.1) * canvas.width * 0.75, fx.params[1] ?? 0.7);
+      case "wiggle": return applyWiggle(canvas, fx, time);
+      case "vignette": return applyVignette(canvas, fx);
+      case "film": return applyFilm(canvas, fx, time);
+      case "tv": return applyTV(canvas, fx, time);
+      default: return canvas;
+    }
+  }
+
+  function drawTextClip(ctx, clip) {
+    const p = state.project;
+    const scale = ctx.canvas.width / p.width;
+    const size = Number.parseFloat(clip.opts.size ?? 48) * scale;
+    const color = clip.color || "#f3efe6";
+    const x = Number.parseFloat(clip.opts.x ?? p.width / 2) * scale;
+    const y = Number.parseFloat(clip.opts.y ?? p.height / 2) * scale;
+    ctx.save();
+    ctx.fillStyle = color;
+    ctx.textAlign = clip.opts.x ? "left" : "center";
+    ctx.textBaseline = "middle";
+    ctx.font = `600 ${Math.max(10, size)}px "Space Grotesk", sans-serif`;
+    const lines = String(clip.text || clip.name || "").split("\\n");
+    lines.forEach((line, i) => ctx.fillText(line, x, y + i * size * 1.15));
+    ctx.restore();
+  }
+
+  function drawClipLayer(clip, time) {
+    const w = labCanvas.width, h = labCanvas.height;
+    const layer = makeCanvas(w, h);
+    const ctx = layer.getContext("2d", { willReadFrequently: true });
+    const filter = buildFilter(clip.fx);
+    if (clip.type === "color") {
+      ctx.fillStyle = clip.color || "#ff7a18";
+      ctx.fillRect(0, 0, w, h);
+    } else if (clip.type === "text") {
+      drawTextClip(ctx, clip);
+    } else {
+      drawSourceInto(ctx, clip, time, filter);
+    }
+    let result = layer;
+    for (const fx of clip.fx) {
+      result = applyFx(result, fx, time);
+    }
+    return result;
+  }
+
+  function drawFrame(time) {
+    if (!state.project || !labCtx) return;
+    const p = state.project;
+    const w = labCanvas.width, h = labCanvas.height;
+    labCtx.clearRect(0, 0, w, h);
+    labCtx.fillStyle = "#050608";
+    labCtx.fillRect(0, 0, w, h);
+
+    const active = p.clips.filter((c) => time >= c.start - 1e-6 && time < c.start + c.length - 1e-6);
+    for (const clip of active) {
+      const local = time - clip.start;
+      let alpha = clamp(Number.parseFloat(clip.opts.opacity ?? 1), 0, 1);
+      const fin = Number.parseFloat(clip.opts.fadein ?? 0);
+      const fout = Number.parseFloat(clip.opts.fadeout ?? 0);
+      if (fin > 0 && local < fin) alpha *= clamp(local / fin, 0, 1);
+      if (fout > 0 && local > clip.length - fout) alpha *= clamp((clip.length - local) / fout, 0, 1);
+      if (alpha <= 0) continue;
+      const layer = drawClipLayer(clip, time);
+      labCtx.save();
+      labCtx.globalAlpha = alpha;
+      const blend = String(clip.opts.blend || "").toLowerCase();
+      labCtx.globalCompositeOperation = blend === "addition" ? "lighter" :
+        blend === "multiply" ? "multiply" :
+        blend === "screen" ? "screen" :
+        blend === "overlay" ? "overlay" : "source-over";
+      labCtx.drawImage(layer, 0, 0);
+      labCtx.restore();
+    }
+    // project-wide output fx
+    if (p.outputfx.length) {
+      const base = makeCanvas(w, h);
+      base.getContext("2d").drawImage(labCanvas, 0, 0);
+      let result = base;
+      for (const fx of p.outputfx) result = applyFx(result, fx, time);
+      labCtx.clearRect(0, 0, w, h);
+      labCtx.drawImage(result, 0, 0);
+    }
+    if (state.playing && source.kind === "video" && source.video) {
+      if (source.video.paused) source.video.play().catch(() => {});
+    }
+    if (!state.playing && source.kind === "video" && source.video) source.video.pause();
+  }
+
+  function updateLabTransport() {
+    if (!state.project) return;
+    const p = state.project;
+    if (labRange) labRange.value = String(clamp(state.time, 0, p.length));
+    if (labTime) labTime.textContent = `${fmtTime(state.time, 2)} / ${fmtTime(p.length, 2)}`;
+    const ph = labPlayhead();
+    if (ph) ph.style.left = `${(clamp(state.time, 0, p.length) / p.length) * 100}%`;
+    labPlay?.classList.toggle("is-playing", state.playing);
+  }
+
+  function labLoop(ts) {
+    if (!state.project) {
+      requestAnimationFrame(labLoop);
+      return;
+    }
+    if (!state.lastTs) state.lastTs = ts;
+    const dt = Math.min(0.06, (ts - state.lastTs) / 1000);
+    state.lastTs = ts;
+    if (state.playing) {
+      state.time += dt;
+      if (state.time >= state.project.length) state.time = 0;
+      state.dirty = true;
+    }
+    if (state.dirty) {
+      drawFrame(state.time);
+      updateLabTransport();
+      state.dirty = false;
+    }
+    requestAnimationFrame(labLoop);
+  }
+
+  function loadDemoMedia() {
+    if (source.objectUrl) URL.revokeObjectURL(source.objectUrl);
+    if (source.video) { source.video.pause(); source.video = null; }
+    source.objectUrl = null;
+    source.kind = "demo";
+    source.ready = false;
+    const img = new Image();
+    img.src = "assets/demo-source.jpg";
+    img.onload = () => {
+      source.image = img;
+      source.ready = true;
+      state.dirty = true;
+    };
+    img.onerror = () => {
+      source.image = null;
+      source.ready = false;
+      state.dirty = true;
+    };
+  }
+
+  function loadMediaFile(file) {
+    if (!file) return;
+    if (source.objectUrl) URL.revokeObjectURL(source.objectUrl);
+    if (source.video) { source.video.pause(); source.video = null; }
+    source.objectUrl = URL.createObjectURL(file);
+    if (file.type.startsWith("video/")) {
+      const video = document.createElement("video");
+      video.src = source.objectUrl;
+      video.muted = true;
+      video.loop = true;
+      video.playsInline = true;
+      video.preload = "auto";
+      video.addEventListener("loadeddata", () => {
+        source.video = video;
+        source.image = null;
+        source.kind = "video";
+        source.ready = true;
+        state.dirty = true;
+        if (state.playing) video.play().catch(() => {});
+      }, { once: true });
+    } else {
+      const img = new Image();
+      img.src = source.objectUrl;
+      img.onload = () => {
+        source.image = img;
+        source.video = null;
+        source.kind = "image";
+        source.ready = true;
+        state.dirty = true;
+      };
+    }
+    state.time = 0;
+  }
+
+  function applyPreset(name) {
+    const text = PRESETS[name];
+    if (!text || !labSource) return;
+    labSource.value = text;
+    $$(".chip[data-preset]").forEach((chip) => chip.classList.toggle("is-active", chip.dataset.preset === name));
+    updateLineNumbers();
+    setProjectFromText(text, { resetTime: true });
+    state.time = 0;
+    state.dirty = true;
+  }
+
+  labSource?.addEventListener("input", () => {
+    updateLineNumbers();
+    setProjectFromText(labSource.value, { resetTime: false });
+    state.dirty = true;
+  });
+  labSource?.addEventListener("scroll", () => {
+    if (labLines) labLines.scrollTop = labSource.scrollTop;
+  });
+  labSource?.addEventListener("keydown", (event) => {
+    if (event.key !== "Tab") return;
+    event.preventDefault();
+    const start = labSource.selectionStart;
+    const end = labSource.selectionEnd;
+    labSource.value = `${labSource.value.slice(0, start)}  ${labSource.value.slice(end)}`;
+    labSource.selectionStart = labSource.selectionEnd = start + 2;
+    labSource.dispatchEvent(new Event("input"));
+  });
+
+  $("#lab-run")?.addEventListener("click", () => {
+    if (!setProjectFromText(labSource.value, { resetTime: false })) return;
+    state.dirty = true;
+    animateRunBadge();
+  });
+  $("#lab-copy")?.addEventListener("click", (event) => writeClipboard(labSource.value, event.currentTarget));
+  $("#lab-download")?.addEventListener("click", () => {
+    const blob = new Blob([labSource.value], { type: "text/plain" });
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = "project.tved";
+    a.click();
+    window.setTimeout(() => URL.revokeObjectURL(a.href), 1500);
+  });
+
+  labPlay?.addEventListener("click", () => {
+    state.playing = !state.playing;
+    state.lastTs = 0;
+    state.dirty = true;
+    if (!state.playing && source.video) source.video.pause();
+    if (state.playing && source.video) source.video.play().catch(() => {});
+  });
+
+  labRange?.addEventListener("input", () => {
+    if (!state.project) return;
+    state.time = clamp(Number(labRange.value), 0, state.project.length);
+    state.dirty = true;
+    if (source.video) {
+      try { source.video.currentTime = state.time % (source.video.duration || 1); } catch { /* ignore */ }
+    }
+  });
+
+  $("#lab-upload")?.addEventListener("click", () => $("#lab-file")?.click());
+  $("#lab-file")?.addEventListener("change", (event) => loadMediaFile(event.target.files?.[0]));
+  $("#lab-source-reset")?.addEventListener("click", () => {
+    loadDemoMedia();
+    state.time = 0;
+    state.dirty = true;
+  });
+
+  if (labDrop) {
+    ["dragenter", "dragover"].forEach((ev) => labDrop.addEventListener(ev, (event) => {
+      event.preventDefault();
+      labDrop.classList.add("is-dragging");
+    }));
+    ["dragleave", "drop"].forEach((ev) => labDrop.addEventListener(ev, (event) => {
+      event.preventDefault();
+      labDrop.classList.remove("is-dragging");
+    }));
+    labDrop.addEventListener("drop", (event) => {
+      const file = event.dataTransfer?.files?.[0];
+      if (file) loadMediaFile(file);
+    });
+  }
+
+  $$(".chip[data-preset]").forEach((chip) => {
+    chip.addEventListener("click", () => applyPreset(chip.dataset.preset));
+  });
+
+  function animateRunBadge() {
+    if (!labStatus) return;
+    const old = labStatus.textContent;
+    labStatus.textContent = "rendering preview…";
+    window.setTimeout(() => { labStatus.textContent = old; }, 550);
+  }
+
+  if (labSource) {
+    labSource.value = PRESETS.newblue;
+    updateLineNumbers();
+    loadDemoMedia();
+    setProjectFromText(PRESETS.newblue, { resetTime: true });
+    state.time = 0;
+    state.dirty = true;
+    requestAnimationFrame(labLoop);
+  }
+})();

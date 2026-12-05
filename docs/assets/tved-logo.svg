@@ -1,0 +1,80 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512" role="img" aria-labelledby="title desc">
+  <title id="title">tved logo</title>
+  <desc id="desc">A dark terminal window with an orange V and play mark, a timeline, and the tved wordmark.</desc>
+  <defs>
+    <linearGradient id="card" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#1b1d26"/>
+      <stop offset="1" stop-color="#0c0d12"/>
+    </linearGradient>
+    <linearGradient id="chrome" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#252833"/>
+      <stop offset="1" stop-color="#181a22"/>
+    </linearGradient>
+    <linearGradient id="vegas" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#ffc35a"/>
+      <stop offset="0.42" stop-color="#ff7a18"/>
+      <stop offset="1" stop-color="#ff2d55"/>
+    </linearGradient>
+    <linearGradient id="warm" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffdda1"/>
+      <stop offset="1" stop-color="#ff9a3c"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="50%" cy="48%" r="52%">
+      <stop offset="0" stop-color="#ff6a1a" stop-opacity="0.28"/>
+      <stop offset="1" stop-color="#ff6a1a" stop-opacity="0"/>
+    </radialGradient>
+    <pattern id="grid" width="24" height="24" patternUnits="userSpaceOnUse">
+      <path d="M24 0H0V24" fill="none" stroke="#ffffff" stroke-opacity="0.045" stroke-width="1"/>
+    </pattern>
+    <pattern id="scan" width="4" height="4" patternUnits="userSpaceOnUse">
+      <path d="M0 3.5H4" stroke="#000000" stroke-opacity="0.12" stroke-width="1"/>
+    </pattern>
+    <filter id="soft" x="-30%" y="-30%" width="160%" height="160%">
+      <feGaussianBlur stdDeviation="10"/>
+    </filter>
+    <filter id="shadow" x="-20%" y="-20%" width="140%" height="150%">
+      <feDropShadow dx="0" dy="10" stdDeviation="18" flood-color="#000000" flood-opacity="0.45"/>
+    </filter>
+    <clipPath id="round">
+      <rect x="20" y="20" width="472" height="472" rx="72"/>
+    </clipPath>
+  </defs>
+
+  <rect x="20" y="20" width="472" height="472" rx="72" fill="url(#card)" stroke="#2c303c" stroke-width="2" filter="url(#shadow)"/>
+  <g clip-path="url(#round)">
+    <rect x="20" y="20" width="472" height="472" fill="url(#grid)"/>
+    <rect x="20" y="20" width="472" height="66" fill="url(#chrome)"/>
+    <rect x="20" y="84" width="472" height="2" fill="#343846"/>
+    <circle cx="54" cy="53" r="7" fill="#ff5f57"/>
+    <circle cx="78" cy="53" r="7" fill="#febc2e"/>
+    <circle cx="102" cy="53" r="7" fill="#28c840"/>
+    <text x="144" y="59" fill="#7c8194" font-family="DejaVu Sans Mono, monospace" font-size="15" letter-spacing="1">tved — terminal video editor</text>
+
+    <rect x="46" y="104" width="420" height="38" rx="8" fill="#0d0f15" stroke="#232632"/>
+    <text x="60" y="130" font-family="DejaVu Sans Mono, monospace" font-size="20" font-weight="700" xml:space="preserve"><tspan fill="#7ee787">›</tspan> <tspan fill="#ece8df">tved</tspan> <tspan fill="#ff8a2a">edit</tspan> <tspan fill="#72788c">timeline.tved</tspan></text>
+    <rect x="386" y="113" width="10" height="20" rx="2" fill="#ff7a18"/>
+
+    <ellipse cx="245" cy="254" rx="185" ry="126" fill="url(#glow)"/>
+    <g fill="none" stroke="url(#vegas)" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M138 162 L220 338" stroke-width="54"/>
+      <path d="M302 162 L220 338" stroke-width="54"/>
+    </g>
+    <path d="M330 192 L420 256 L330 320 Z" fill="url(#vegas)" stroke="#ffb15a" stroke-opacity="0.35" stroke-width="2"/>
+    <path d="M350 222 L386 256 L350 290 Z" fill="#15161d"/>
+
+    <g opacity="0.95">
+      <rect x="64" y="370" width="384" height="14" rx="4" fill="#171922" stroke="#2c303c"/>
+      <rect x="68" y="372" width="76" height="10" rx="2" fill="#ff7a18"/>
+      <rect x="146" y="372" width="52" height="10" rx="2" fill="#ff2d55"/>
+      <rect x="200" y="372" width="118" height="10" rx="2" fill="#22c7a9"/>
+      <rect x="320" y="372" width="42" height="10" rx="2" fill="#ffd166"/>
+      <rect x="364" y="372" width="80" height="10" rx="2" fill="#7c8194"/>
+      <path d="M302 356 L310 366 L294 366 Z" fill="#ece8df"/>
+      <rect x="300" y="366" width="4" height="30" rx="2" fill="#ece8df"/>
+    </g>
+
+    <text x="54" y="452" fill="#f3efe6" font-family="DejaVu Sans Mono, monospace" font-size="78" font-weight="700" letter-spacing="-3">tved</text>
+    <text x="60" y="482" fill="#8d93a6" font-family="DejaVu Sans Mono, monospace" font-size="13" letter-spacing="4.2">TERMINAL VIDEO EDITOR</text>
+    <rect x="20" y="20" width="472" height="472" fill="url(#scan)" opacity="0.55"/>
+  </g>
+</svg>
