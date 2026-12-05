@@ -56,7 +56,7 @@ curl -fsSL https://tansecret115-dot.github.io/manjaros-tved/install.sh | bash
 curl -fsSL https://tansecret115-dot.github.io/manjaros-tved/install.sh | bash -s -- --system
 ```
 
-The installer also adds `tved-update`, which downloads the latest source and recompiles it in place:
+The installer detects Arch, Debian/Ubuntu, Fedora/RHEL, openSUSE, Alpine, Void, and Solus systems and installs any missing compiler, `curl`, `ffmpeg`, or `ffprobe` packages with sudo. Use `--no-deps` to skip that. It also adds `tved-update`, which downloads the latest source and recompiles it in place:
 
 ```sh
 tved-update

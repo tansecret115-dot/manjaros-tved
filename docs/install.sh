@@ -9,6 +9,7 @@ PREFIX=""
 MODE="auto"
 SOURCE=""
 WRITE_UPDATER=1
+NO_DEPS=0
 
 say()  { printf '\033[1;33m==>\033[0m %s\n' "$*"; }
 ok()   { printf '\033[1;32m  ✓\033[0m %s\n' "$*"; }
@@ -27,6 +28,7 @@ Usage:
   ./install.sh --bin-dir DIR   # exact directory for the tved binary
   ./install.sh --from FILE     # compile a local tved.c
   ./install.sh --no-update     # don't install tved-update
+  ./install.sh --no-deps       # don't install missing system packages
 
 Environment:
   TVED_RAW_URL   override the tved.c download URL
@@ -48,10 +50,89 @@ while [ "$#" -gt 0 ]; do
     --from)          SOURCE="${2:?--from needs a file}"; shift 2 ;;
     --from=*)        SOURCE="${1#*=}"; shift ;;
     --no-update)     WRITE_UPDATER=0; shift ;;
+    --no-deps)       NO_DEPS=1; shift ;;
     -h|--help)       usage; exit 0 ;;
     *)               die "unknown option: $1 (try --help)" ;;
   esac
 done
+
+detect_pm() {
+  if [ "$(uname -s)" = "Darwin" ]; then
+    echo "mac"
+    return
+  fi
+  if command -v pacman >/dev/null 2>&1; then echo "arch"
+  elif command -v apt-get >/dev/null 2>&1; then echo "debian"
+  elif command -v dnf >/dev/null 2>&1; then echo "fedora"
+  elif command -v yum >/dev/null 2>&1; then echo "rhel"
+  elif command -v zypper >/dev/null 2>&1; then echo "suse"
+  elif command -v apk >/dev/null 2>&1; then echo "alpine"
+  elif command -v xbps-install >/dev/null 2>&1; then echo "void"
+  elif command -v eopkg >/dev/null 2>&1; then echo "solus"
+  else echo "unknown"
+  fi
+}
+
+run_priv() {
+  if [ "$(id -u)" -eq 0 ]; then
+    "$@"
+  elif command -v sudo >/dev/null 2>&1; then
+    sudo "$@"
+  else
+    die "missing privileges for: $* (run as root or install sudo)"
+  fi
+}
+
+have_compiler() {
+  if [ -n "${CC:-}" ] && command -v "$CC" >/dev/null 2>&1; then return 0; fi
+  command -v cc >/dev/null 2>&1 || command -v gcc >/dev/null 2>&1 || command -v clang >/dev/null 2>&1
+}
+have_fetch() { command -v curl >/dev/null 2>&1 || command -v wget >/dev/null 2>&1; }
+have_ffmpeg() { command -v ffmpeg >/dev/null 2>&1 && command -v ffprobe >/dev/null 2>&1; }
+
+install_packages() {
+  local pm="$1"
+  case "$pm" in
+    arch)
+      run_priv pacman -S --needed --noconfirm gcc ffmpeg curl
+      ;;
+    debian)
+      run_priv apt-get update
+      run_priv env DEBIAN_FRONTEND=noninteractive apt-get install -y build-essential ffmpeg curl
+      ;;
+    fedora|rhel)
+      run_priv dnf install -y gcc make curl 2>/dev/null || run_priv yum install -y gcc make curl
+      if ! have_ffmpeg; then
+        run_priv dnf install -y ffmpeg-free 2>/dev/null || run_priv dnf install -y ffmpeg 2>/dev/null ||           run_priv yum install -y ffmpeg 2>/dev/null || true
+      fi
+      ;;
+    suse)
+      run_priv zypper --non-interactive install gcc make curl ffmpeg
+      ;;
+    alpine)
+      run_priv apk add --no-cache build-base curl ffmpeg
+      ;;
+    void)
+      run_priv xbps-install -Sy gcc make curl ffmpeg
+      ;;
+    solus)
+      run_priv eopkg install -y gcc make curl ffmpeg
+      ;;
+    mac)
+      if ! xcode-select -p >/dev/null 2>&1; then
+        warn "Xcode Command Line Tools are missing; run: xcode-select --install"
+      fi
+      if command -v brew >/dev/null 2>&1; then
+        brew install ffmpeg curl || true
+      else
+        warn "Homebrew is missing; install it from https://brew.sh then run: brew install ffmpeg curl"
+      fi
+      ;;
+    *)
+      warn "unknown package manager; install a C compiler, curl/wget, ffmpeg, and ffprobe manually"
+      ;;
+  esac
+}
 
 if [ -z "$BIN_DIR" ]; then
   if [ -n "$PREFIX" ]; then
@@ -67,6 +148,38 @@ if [ -z "$BIN_DIR" ]; then
   fi
 fi
 
+say "tved installer"
+PM="$(detect_pm)"
+case "$PM" in
+  arch) DISTRO="Arch-based" ;;
+  debian) DISTRO="Debian/Ubuntu-based" ;;
+  fedora) DISTRO="Fedora-based" ;;
+  rhel) DISTRO="RHEL/CentOS-based" ;;
+  suse) DISTRO="openSUSE-based" ;;
+  alpine) DISTRO="Alpine" ;;
+  void) DISTRO="Void Linux" ;;
+  solus) DISTRO="Solus" ;;
+  mac) DISTRO="macOS" ;;
+  *) DISTRO="unknown" ;;
+esac
+ok "detected: $DISTRO"
+
+MISSING=""
+have_compiler || MISSING="$MISSING compiler"
+have_fetch || MISSING="$MISSING curl/wget"
+have_ffmpeg || MISSING="$MISSING ffmpeg/ffprobe"
+
+if [ -n "$MISSING" ]; then
+  if [ "$NO_DEPS" -eq 1 ]; then
+    warn "missing:$MISSING (skipped installing because of --no-deps)"
+  else
+    say "installing missing dependencies:$MISSING"
+    install_packages "$PM"
+  fi
+else
+  ok "dependencies already present"
+fi
+
 # Find a compiler.
 CC_BIN="${CC:-}"
 if [ -n "$CC_BIN" ] && command -v "$CC_BIN" >/dev/null 2>&1; then
@@ -77,8 +190,9 @@ else
     if command -v "$c" >/dev/null 2>&1; then CC_BIN="$c"; break; fi
   done
 fi
-[ -n "$CC_BIN" ] || die "no C compiler found (install gcc or clang)"
+[ -n "$CC_BIN" ] || die "no C compiler found (install gcc/clang or rerun without --no-deps)"
 command -v install >/dev/null 2>&1 || die "the 'install' command is missing"
+have_fetch || die "need curl or wget to download tved.c"
 [ -n "$RAW_URL" ] || die "no source URL configured"
 
 # Download helper.
@@ -93,7 +207,6 @@ fetch() {
   fi
 }
 
-say "tved installer"
 ok "compiler: $CC_BIN"
 ok "install directory: $BIN_DIR"
 
