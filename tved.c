@@ -194,6 +194,7 @@ enum {
     FXE_NEWSPRINT, FXE_LIGHTRAYS, FXE_BORDER, FXE_BUMPMAP, FXE_LENSFLARE, FXE_GLOW,
     FXE_ECHO, FXE_SHAKE, FXE_VIGNETTE, FXE_CROP,
     FXE_LEVELS, FXE_CHROMAKEY,
+    FXE_GHOST, FXE_LINEDRAW, FXE_GLOWPRO, FXE_WIGGLE, FXE_FISHEYE, FXE_DUOCHROME,
     /* legacy tved effects, kept so older projects and the short text options still work */
     FXE_SWIRL_DEG, FXE_BULGE, FXE_WAVE_PIX, FXE_SHARPEN, FXE_UNSHARP, FXE_PIXELATE,
     FXE_MIRROR, FXE_FLIP, FXE_EDGES, FXE_CONV
@@ -677,6 +678,41 @@ static int fx_parse(Project *P, int ln, Clip *c, const char *s)
         double d[6] = { 0.16, 0.956, 0.094, 0, 1, 0 };
         for (int k = 0; k < 6; k++) q[k] = nv > k ? q[k] : d[k];
         f->ip[0] = nv > 6 && q[6] != 0;
+    }
+    else if (!strcmp(n, "aeghost") || !strcmp(n, "newblueghost")) {
+        f->type = FXE_GHOST;
+        double d[5] = {0.85,0.035,1,1,1};
+        for (int k = 0; k < 5; k++) q[k] = nv > k ? q[k] : d[k];
+    }
+    else if (!strcmp(n, "linedraw") || !strcmp(n, "linedrawing") || !strcmp(n, "newbluelinedrawing")) {
+        f->type = FXE_LINEDRAW;
+        f->ip[0] = nv > 0 && q[0] != 0;
+        double d[4] = {1,1,1,0.55};
+        for (int k = 0; k < 4; k++) q[k] = nv > k + 1 ? q[k + 1] : d[k];
+        if (nv > 0 && q[0] < 0) q[0] = 0;
+    }
+    else if (!strcmp(n, "glowpro") || !strcmp(n, "leglowpro")) {
+        f->type = FXE_GLOWPRO;
+        double d[10] = {0.08,0.7,0,1,1,1,1,0,0,0};
+        for (int k = 0; k < 10; k++) q[k] = nv > k ? q[k] : d[k];
+    }
+    else if (!strcmp(n, "wiggle") || !strcmp(n, "mewiggle")) {
+        f->type = FXE_WIGGLE;
+        q[0] = nv > 0 ? fx_clamp(q[0], 0, 100) : 20;
+        q[1] = nv > 1 ? fx_clamp(q[1], 0.05, 50) : 1;
+        q[2] = nv > 2 ? fx_clamp(q[2], 0, 20) : 0.5;
+    }
+    else if (!strcmp(n, "fisheye") || !strcmp(n, "v4fisheye")) {
+        f->type = FXE_FISHEYE;
+        q[0] = nv > 0 ? fx_clamp(q[0], -1, 1) : 0.545;
+        q[1] = nv > 1 ? fx_clamp(q[1], 0, 1) : 0.5;
+        q[2] = nv > 2 ? fx_clamp(q[2], 0, 1) : 0.5;
+    }
+    else if (!strcmp(n, "duochrome") || !strcmp(n, "aeduochrome")) {
+        f->type = FXE_DUOCHROME;
+        double d[6] = {0.31,0,0.31, 0,1,0};
+        for (int k = 0; k < 6; k++) q[k] = nv > k ? fx_clamp(q[k], 0, 1) : d[k];
+        q[6] = nv > 6 ? fx_clamp(q[6], 0, 1) : 1;
     }
     else if (!strcmp(n, "seccc") || !strcmp(n, "colorcorrectorsecondary") || !strcmp(n, "secondary")) {
         f->type = FXE_SECCC;
@@ -2563,7 +2599,70 @@ static void effects(Str *f, Project *P, Clip *c, int w, int h, const char *workd
             sfree(&sh);
             break;
         }
-        case FXE_GLOW: {
+        case FXE_GHOST: {
+            double amount = fx_clamp(e->p[0], 0, 1);
+            double radius = fx_clamp(e->p[1], 0, 0.4) * fmin(w, h);
+            if (amount <= 0) break;
+            if (radius < 0.5) radius = 0.5;
+            double tr = fx_clamp(e->p[2], 0, 1), tg = fx_clamp(e->p[3], 0, 1), tb = fx_clamp(e->p[4], 0, 1);
+            sa(f, ",format=rgba,split[%s][%s];", l2, l3);
+            sa(f, "[%s]gblur=sigma=%.4f,lutrgb=r='val*%.5f':g='val*%.5f':b='val*%.5f':a='val'[%s];",
+               l3, radius, tr, tg, tb, l3);
+            sa(f, "[%s][%s]blend=all_mode=screen:all_opacity=%.4f,format=rgba", l2, l3, amount);
+            sa(f, ",tmix=frames=4:weights='1 %.4f %.4f %.4f',format=rgba",
+               amount * 0.45, amount * 0.22, amount * 0.1);
+            break;
+        }
+        case FXE_LINEDRAW: {
+            int pen = e->ip[0] != 0;
+            double strength = fx_clamp(e->p[3], 0.02, 1);
+            double low = 0.02 + strength * 0.10;
+            double high = low + 0.08 + strength * 0.12;
+            double tr = fx_clamp(e->p[0], 0, 1), tg = fx_clamp(e->p[1], 0, 1), tb = fx_clamp(e->p[2], 0, 1);
+            sa(f, ",format=gray,edgedetect=low=%.4f:high=%.4f%s,eq=contrast=1.35,format=rgb24",
+               low, high, pen ? ",negate" : "");
+            if (!pen)
+                sa(f, ",lutrgb=r='clip(val*%.5f,0,255)':g='clip(val*%.5f,0,255)':b='clip(val*%.5f,0,255)'",
+                   tr, tg, tb);
+            break;
+        }
+        case FXE_WIGGLE: {
+            double amp = fx_clamp(e->p[0], 0, 100) / 100.0;
+            if (amp <= 0) break;
+            double freq = fx_clamp(e->p[1], 0.05, 50);
+            double speed = fx_clamp(e->p[2], 0, 20);
+            double ax = amp * w * 0.18, ay = amp * h * 0.08;
+            sa(f, ",format=rgba,geq="
+                  "r='r(X+%.5f*sin(2*PI*(%.5f*Y/%d+%.5f*T)),Y+%.5f*cos(2*PI*(%.5f*X/%d+%.5f*T)))':"
+                  "g='g(X+%.5f*sin(2*PI*(%.5f*Y/%d+%.5f*T)),Y+%.5f*cos(2*PI*(%.5f*X/%d+%.5f*T)))':"
+                  "b='b(X+%.5f*sin(2*PI*(%.5f*Y/%d+%.5f*T)),Y+%.5f*cos(2*PI*(%.5f*X/%d+%.5f*T)))':"
+                  "a='alpha(X,Y)'",
+               ax, freq, h, speed, ay, freq, w, speed,
+               ax, freq, h, speed, ay, freq, w, speed,
+               ax, freq, h, speed, ay, freq, w, speed);
+            break;
+        }
+        case FXE_FISHEYE: {
+            double amt = fx_clamp(e->p[0], -1, 1);
+            if (fabs(amt) < 1e-4) break;
+            double cx = fx_clamp(e->p[1], 0, 1), cy = fx_clamp(e->p[2], 0, 1);
+            sa(f, ",lenscorrection=cx=%.5f:cy=%.5f:k1=%.5f:k2=%.5f:i=bilinear:fc=black@0",
+               cx, cy, -amt, -amt * 0.15);
+            break;
+        }
+        case FXE_DUOCHROME: {
+            double r0 = fx_clamp(e->p[0], 0, 1) * 255, g0 = fx_clamp(e->p[1], 0, 1) * 255, b0 = fx_clamp(e->p[2], 0, 1) * 255;
+            double r1 = fx_clamp(e->p[3], 0, 1) * 255, g1 = fx_clamp(e->p[4], 0, 1) * 255, b1 = fx_clamp(e->p[5], 0, 1) * 255;
+            const char *L = "(0.299*r(X,Y)+0.587*g(X,Y)+0.114*b(X,Y))";
+            sa(f, ",format=rgba,geq="
+                  "r='clip(%.4f+(%.4f)*(%s)/255,0,255)':"
+                  "g='clip(%.4f+(%.4f)*(%s)/255,0,255)':"
+                  "b='clip(%.4f+(%.4f)*(%s)/255,0,255)':a='alpha(X,Y)'",
+               r0, r1 - r0, L, g0, g1 - g0, L, b0, b1 - b0, L);
+            break;
+        }
+        case FXE_GLOW:
+        case FXE_GLOWPRO: {
             double radius = fx_clamp(e->p[0], 0, 0.4) * fmin(w, h);
             double intensity = fx_clamp(e->p[1], 0, 1);
             if (intensity <= 0) break;
@@ -4056,6 +4155,22 @@ static double xml_num(const uint8_t *b, size_t bl, const char *tag, double def)
     return end && end != tmp ? x : def;
 }
 
+static double nb_param(const uint8_t *b, size_t bl, size_t off, int i, double dflt)
+{
+    size_t o = off + (size_t)i * 8;
+    if (o + 4 > bl) return dflt;
+    float f;
+    memcpy(&f, b + o, 4);
+    return isfinite(f) ? (double)f : dflt;
+}
+
+static unsigned nb_u32(const uint8_t *b, size_t bl, size_t off, int i, unsigned dflt)
+{
+    size_t o = off + (size_t)i * 8;
+    if (o + 4 > bl) return dflt;
+    return rd32(b + o);
+}
+
 static void parse_vfx_one(const uint8_t *b, size_t bl, VFx *v)
 {
     vfx_defaults(v);
@@ -4235,6 +4350,62 @@ static void parse_vfx_one(const uint8_t *b, size_t bl, VFx *v)
                 v->type = FXE_WAVE;
                 q[0] = 6; q[1] = 6; q[2] = 0.035; q[3] = 0.025; q[4] = 1.2; q[5] = 0.7;
             }
+        } else if (!strcmp(plug, "e9000877-3f53-4b24-a88c-e2c5841d8cc1")) {
+            /* NewBlue AE Ghost */
+            v->type = FXE_GHOST;
+            v->prm[0] = fx_clamp(nb_param(b, bl, poff, 1, 1), 0, 1);
+            v->prm[1] = fx_clamp(nb_param(b, bl, poff, 3, 0.03), 0.001, 0.4);
+            unsigned c = nb_u32(b, bl, poff, 2, 0xffffff);
+            v->prm[2] = ((c >> 16) & 255) / 255.0;
+            v->prm[3] = ((c >> 8) & 255) / 255.0;
+            v->prm[4] = (c & 255) / 255.0;
+        } else if (!strcmp(plug, "67eceffc-0dd6-4f9d-a709-1ce0f0dbed2a")) {
+            /* NewBlue AE Line Drawing */
+            v->type = FXE_LINEDRAW;
+            int pen = ci_contains(preset, "pen") || ci_contains(preset, "paper");
+            v->ip[0] = pen;
+            unsigned c = nb_u32(b, bl, poff, pen ? 1 : 2, pen ? 0x202020 : 0xdec7bc);
+            v->prm[0] = ((c >> 16) & 255) / 255.0;
+            v->prm[1] = ((c >> 8) & 255) / 255.0;
+            v->prm[2] = (c & 255) / 255.0;
+            v->prm[3] = fx_clamp(nb_param(b, bl, poff, pen ? 3 : 4, 0.6), 0.02, 1);
+        } else if (!strcmp(plug, "5b9a8fb4-a4e5-42ec-96fe-0d7a9ba2a992")) {
+            /* NewBlue LE Glow Pro */
+            v->type = FXE_GLOWPRO;
+            unsigned c = nb_u32(b, bl, poff, 3, 0xffffff);
+            v->prm[0] = fx_clamp(nb_param(b, bl, poff, 4, 0.1) * 0.2, 0.005, 0.4);
+            v->prm[1] = fx_clamp(nb_param(b, bl, poff, 5, 0.7), 0.05, 1);
+            v->prm[2] = 0;
+            v->prm[3] = ((c >> 16) & 255) / 255.0;
+            v->prm[4] = ((c >> 8) & 255) / 255.0;
+            v->prm[5] = (c & 255) / 255.0;
+            v->prm[6] = 1;
+        } else if (!strcmp(plug, "ced66f98-947b-4616-95bf-1ef3d4a6a906")) {
+            /* NewBlue ME Wiggle */
+            v->type = FXE_WIGGLE;
+            v->prm[0] = fx_clamp(nb_param(b, bl, poff, 2, 0.2) * 100, 0, 100);
+            v->prm[1] = fx_clamp(nb_param(b, bl, poff, 3, 1), 0.05, 50);
+            v->prm[2] = fx_clamp(nb_param(b, bl, poff, 1, 0.5), 0, 20);
+        } else if (!strcmp(plug, "8caaa2ea-af79-49df-9916-6d2c26cc2935")) {
+            /* NewBlue V4 Fish Eye */
+            v->type = FXE_FISHEYE;
+            double fa = nb_param(b, bl, poff, 3, 0);
+            if (fabs(fa) < 1e-5) fa = nb_param(b, bl, poff, 2, 0.545);
+            v->prm[0] = fx_clamp(fa, -1, 1);
+            v->prm[1] = fx_clamp(nb_param(b, bl, poff, 1, 0.5), 0, 1);
+            v->prm[2] = 0.5;
+        } else if (!strcmp(plug, "befbeec5-6bae-426b-b2e8-76d19b37810e")) {
+            /* NewBlue AE DuoChrome */
+            v->type = FXE_DUOCHROME;
+            unsigned c0 = nb_u32(b, bl, poff, 1, 0x00800080);
+            unsigned c1 = nb_u32(b, bl, poff, 2, 0x0000ff00);
+            v->prm[0] = ((c0 >> 16) & 255) / 255.0;
+            v->prm[1] = ((c0 >> 8) & 255) / 255.0;
+            v->prm[2] = (c0 & 255) / 255.0;
+            v->prm[3] = ((c1 >> 16) & 255) / 255.0;
+            v->prm[4] = ((c1 >> 8) & 255) / 255.0;
+            v->prm[5] = (c1 & 255) / 255.0;
+            v->prm[6] = fx_clamp(nb_param(b, bl, poff, 3, 1), 0, 1);
         } else if (!strcmp(plug, "b0be237a-5b9f-4f9e-8660-0b5b2f0f5039")) {
             v->type = FXE_SWIRL_DEG; v->prm[0] = 35; v->prm[1] = 1.1;
         } else if (!strcmp(plug, "ef36937c-ed89-4587-a052-a51f966da593")) {
@@ -5134,6 +5305,12 @@ static const char *vfx_type_name(int t)
     case FXE_CROP: return "Crop";
     case FXE_LEVELS: return "Levels";
     case FXE_CHROMAKEY: return "Chroma Keyer";
+    case FXE_GHOST: return "AE Ghost";
+    case FXE_LINEDRAW: return "AE Line Drawing";
+    case FXE_GLOWPRO: return "LE Glow Pro";
+    case FXE_WIGGLE: return "ME Wiggle";
+    case FXE_FISHEYE: return "V4 Fish Eye";
+    case FXE_DUOCHROME: return "AE DuoChrome";
     case FXE_MIRROR: return "Mirror";
     case FXE_FLIP: return "Flip";
     case FXE_CONV: return "Convolution Kernel";
@@ -5261,6 +5438,31 @@ static void emit_vfx(Str *b, const VFx *v)
         sa(b, " fx=\"lensflare:");
         for (int i = 0; i < 11; i++) sa(b, "%s%.9g", i ? "," : "", v->prm[i]);
         sa(b, "\"");
+        break;
+    case FXE_GHOST:
+        sa(b, " fx=\"aeghost:");
+        for (int i = 0; i < 5; i++) sa(b, "%s%.9g", i ? "," : "", v->prm[i]);
+        sa(b, "\"");
+        break;
+    case FXE_LINEDRAW:
+        sa(b, " fx=\"linedraw:%d,%.9g,%.9g,%.9g,%.9g\"", v->ip[0],
+           v->prm[0], v->prm[1], v->prm[2], v->prm[3]);
+        break;
+    case FXE_GLOWPRO:
+        sa(b, " fx=\"glowpro:");
+        for (int i = 0; i < 10; i++) sa(b, "%s%.9g", i ? "," : "", v->prm[i]);
+        sa(b, "\"");
+        break;
+    case FXE_WIGGLE:
+        sa(b, " fx=\"wiggle:%.9g,%.9g,%.9g\"", v->prm[0], v->prm[1], v->prm[2]);
+        break;
+    case FXE_FISHEYE:
+        sa(b, " fx=\"fisheye:%.9g,%.9g,%.9g\"", v->prm[0], v->prm[1], v->prm[2]);
+        break;
+    case FXE_DUOCHROME:
+        sa(b, " fx=\"duochrome:");
+        for (int i = 0; i < 6; i++) sa(b, "%s%.9g", i ? "," : "", v->prm[i]);
+        sa(b, ",%.9g\"", v->prm[6]);
         break;
     case FXE_GLOW:
         sa(b, " fx=\"glow:");
@@ -6027,6 +6229,8 @@ static void usage(void)
          "    crop=ANCHOR,XSCALE,YSCALE,X,Y,ANGLE,OPACITY\n"
          "    levels=CHANNEL,IN_LO,IN_HI,OUT_LO,OUT_HI,GAMMA\n"
          "    chromakey=R,G,B,LOW,HIGH,BLUR[,SHOWMASK]\n"
+         "    aeghost=AMOUNT,RADIUS,R,G,B linedraw=MODE,R,G,B,STRENGTH glowpro=RADIUS,INTENSITY,R,G,B\n"
+         "    wiggle=AMOUNT,FREQ,SPEED fisheye=AMOUNT,CX,CY duochrome=R0,G0,B0,R1,G1,B1[,MIX]\n"
          "    deform=14 values|divided|multiplied|shear-horizontally|... vswirl=AMOUNT,CX,CY,SX,SY vwave=FX,FY,AX,AY,PHX,PHY\n"
          "    cookie=SHAPE,METHOD,SIZE,FEATHER,BORDER,REPX,REPY,CX,CY,R,G,B\n"
          "    spherize=AMOUNT,CX,CY,SX,SY vpinch=AMOUNT,CX,CY,SX,SY\n"
