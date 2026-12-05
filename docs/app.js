@@ -1045,6 +1045,160 @@ audio 1 0 8 demo vol=0.8`
     return out;
   }
 
+  function warpPixels(canvas, mapper, transparentInvalid = false) {
+    const w = canvas.width, h = canvas.height;
+    const src = getPixels(canvas).data;
+    const out = makeCanvas(w, h);
+    const octx = out.getContext("2d");
+    const img = octx.createImageData(w, h);
+    const dst = img.data;
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const p = mapper((x + 0.5) / w, (y + 0.5) / h);
+        const di = (y * w + x) * 4;
+        if (!p || p.su < 0 || p.su > 1 || p.sv < 0 || p.sv > 1) {
+          dst[di] = dst[di + 1] = dst[di + 2] = 0;
+          dst[di + 3] = transparentInvalid ? 0 : 255;
+          continue;
+        }
+        const sx = clamp(Math.round(p.su * w - 0.5), 0, w - 1);
+        const sy = clamp(Math.round(p.sv * h - 0.5), 0, h - 1);
+        const si = (sy * w + sx) * 4;
+        dst[di] = src[si];
+        dst[di + 1] = src[si + 1];
+        dst[di + 2] = src[si + 2];
+        dst[di + 3] = src[si + 3];
+      }
+    }
+    octx.putImageData(img, 0, 0);
+    return out;
+  }
+
+  function applySwirl(canvas, fx) {
+    const amount = fx.params[0] ?? 0;
+    const cx = 0.5 + 0.5 * (fx.params[1] ?? 0);
+    const cy = 0.5 - 0.5 * (fx.params[2] ?? 0);
+    const sx = 0.5 * Math.max(Math.abs(fx.params[3] ?? 1), 0.001);
+    const sy = 0.5 * Math.max(Math.abs(fx.params[4] ?? 1), 0.001);
+    return warpPixels(canvas, (u, v) => {
+      const dx = (u - cx) / sx, dy = (v - cy) / sy;
+      const rr = Math.sqrt(dx * dx + dy * dy);
+      const ff = clamp(1 - rr, 0, 1);
+      const th = -15 * amount * ff * ff;
+      const cs = Math.cos(th), sn = Math.sin(th);
+      return { su: cx + (cs * dx - sn * dy) * sx, sv: cy + (sn * dx + cs * dy) * sy };
+    });
+  }
+
+  function applyPinch(canvas, fx) {
+    const amount = fx.params[0] ?? 0;
+    const cx = fx.params[1] ?? 0.5;
+    const cy = fx.params[2] ?? 0.5;
+    const rx = 0.5 * Math.max(Math.abs(fx.params[3] ?? 1), 0.001);
+    const ry = 0.5 * Math.max(Math.abs(fx.params[4] ?? 1), 0.001);
+    return warpPixels(canvas, (u, v) => {
+      const dx = u - cx, dy = v - cy;
+      const rr = Math.sqrt((dx / rx) * (dx / rx) + (dy / ry) * (dy / ry));
+      let hh = rr < 1 ? Math.cos(Math.PI * 0.5 * rr) : 0;
+      hh *= hh;
+      return { su: cx + dx * (1 - 0.8 * amount * hh), sv: cy + dy * (1 - 0.8 * amount * hh) };
+    });
+  }
+
+  function applyWave(canvas, fx) {
+    const p = fx.params;
+    const fx1 = p[0] ?? 0, fy = p[1] ?? 0, ax = p[2] ?? 0, ay = p[3] ?? 0, phx = p[4] ?? 0, phy = p[5] ?? 0;
+    return warpPixels(canvas, (u, v) => ({
+      su: u + ax * Math.sin(Math.PI * fx1 * v + phx),
+      sv: v + ay * Math.sin(Math.PI * fy * u + phy)
+    }));
+  }
+
+  function applyDeform(canvas, fx) {
+    const p = fx.params;
+    const A = p[0] ?? 0, fl = (p[1] ?? 0) !== 0 ? 1 : 0;
+    const kT = 1 - A * (p[6] ?? 0), kB = 1 - A * (p[7] ?? 0);
+    const kL = 1 - A * (p[8] ?? 0), kR = 1 - A * (p[9] ?? 0);
+    const exL = -0.5 * A * (p[12] ?? 0) * fl, exR = -0.5 * A * (p[13] ?? 0) * fl;
+    const eyT = 0.5 * A * (p[10] ?? 0) * fl, eyB = 0.5 * A * (p[11] ?? 0) * fl;
+    const c0x = 0.5 - 0.5 * kT + exL, c0y = 0.5 - 0.5 * kL + eyT;
+    const c1x = 0.5 + 0.5 * kT + exR, c1y = 0.5 - 0.5 * kR + eyT;
+    const c2x = 0.5 - 0.5 * kB + exL, c2y = 0.5 + 0.5 * kL + eyB;
+    const c3x = 0.5 + 0.5 * kB + exR, c3y = 0.5 + 0.5 * kR + eyB;
+    const u20 = -0.5 * A * (p[10] ?? 0), u21 = -0.5 * A * (p[11] ?? 0);
+    const u22 = 0.5 * A * (p[12] ?? 0), u23 = 0.5 * A * (p[13] ?? 0);
+    const shx = A * (p[4] ?? 0), shy = A * (p[5] ?? 0);
+    return warpPixels(canvas, (u, v) => {
+      let pu = u, pv = v, Px = u, Py = v;
+      for (let it = 0; it < 6; it++) {
+        const t0x = c0x + (c1x - c0x) * pu, t0y = c0y + (c1y - c0y) * pu;
+        const b0x = c2x + (c3x - c2x) * pu, b0y = c2y + (c3y - c2y) * pu;
+        let qx = t0x + (b0x - t0x) * pv, qy = t0y + (b0y - t0y) * pv;
+        let dux = (c1x - c0x) + ((c3x - c2x) - (c1x - c0x)) * pv;
+        let duy = (c1y - c0y) + ((c3y - c2y) - (c1y - c0y)) * pv;
+        let dvx = b0x - t0x, dvy = b0y - t0y;
+        const bu = 4 * pu * (1 - pu), bv = 4 * pv * (1 - pv);
+        const kv = u20 + (u21 - u20) * pv;
+        const ku = u22 + (u23 - u22) * pu;
+        qx += ku * bv; qy += kv * bu;
+        dux += (u23 - u22) * bv; duy += kv * (4 - 8 * pu);
+        dvx += ku * (4 - 8 * pv); dvy += (u21 - u20) * bu;
+        Px = qx + shx * (qy - 0.5);
+        Py = qy + shy * (qx - 0.5);
+        const j00 = dux + shx * duy, j01 = dvx + shx * dvy;
+        const j10 = duy + shy * dux, j11 = dvy + shy * dvx;
+        let det = j00 * j11 - j01 * j10;
+        if (Math.abs(det) < 1e-6) det = det < 0 ? -1e-6 : 1e-6;
+        if (it < 5) {
+          const rx = u - Px, ry = v - Py;
+          pu += clamp((j11 * rx - j01 * ry) / det, -0.5, 0.5);
+          pv += clamp((-j10 * rx + j00 * ry) / det, -0.5, 0.5);
+        }
+      }
+      if (Math.abs(Px - u) > 0.002 || Math.abs(Py - v) > 0.002 || pu < 0 || pu > 1 || pv < 0 || pv > 1)
+        return { su: -1, sv: -1 };
+      return { su: pu, sv: pv };
+    }, true);
+  }
+
+  function applyGradient(canvas, fx) {
+    const p = fx.params;
+    const amount = clamp(p[0] ?? 1, 0, 1);
+    const count = Math.round(p[1] ?? 0);
+    if (count < 1 || count > 8) return canvas;
+    const stride = p.length >= 2 + count * 5 ? 5 : 4;
+    const stops = [];
+    for (let i = 0; i < count; i++) {
+      const base = 2 + i * stride;
+      stops.push({ pos: clamp(p[base] ?? 0, 0, 1), r: clamp(p[base + 1] ?? 0, 0, 1), g: clamp(p[base + 2] ?? 0, 0, 1), b: clamp(p[base + 3] ?? 0, 0, 1), a: stride === 5 ? clamp(p[base + 4] ?? 1, 0, 1) : 1 });
+    }
+    stops.sort((a, b) => a.pos - b.pos);
+    return pixelMap(canvas, (data) => {
+      for (let i = 0; i < data.length; i += 4) {
+        const lum = (0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2]) / 255;
+        let a = stops[0], b = stops[stops.length - 1];
+        for (let k = 0; k + 1 < stops.length; k++) if (lum >= stops[k].pos && lum <= stops[k + 1].pos) { a = stops[k]; b = stops[k + 1]; break; }
+        const t = b.pos > a.pos ? clamp((lum - a.pos) / (b.pos - a.pos), 0, 1) : 0;
+        data[i] = data[i] * (1 - amount) + (a.r + (b.r - a.r) * t) * 255 * amount;
+        data[i + 1] = data[i + 1] * (1 - amount) + (a.g + (b.g - a.g) * t) * 255 * amount;
+        data[i + 2] = data[i + 2] * (1 - amount) + (a.b + (b.b - a.b) * t) * 255 * amount;
+      }
+    });
+  }
+
+  function applyMatrix(canvas, fx) {
+    const p = fx.params;
+    if (p.length < 9) return canvas;
+    return pixelMap(canvas, (data) => {
+      for (let i = 0; i < data.length; i += 4) {
+        const r = data[i], g = data[i + 1], b = data[i + 2];
+        data[i] = clamp(p[0] * r + p[1] * g + p[2] * b + (p[3] || 0) * 255, 0, 255);
+        data[i + 1] = clamp(p[4] * r + p[5] * g + p[6] * b + (p[7] || 0) * 255, 0, 255);
+        data[i + 2] = clamp(p[8] * r + p[9] * g + p[10] * b + (p[11] || 0) * 255, 0, 255);
+      }
+    });
+  }
+
   function applyShadow3d(canvas, fx) {
     const w = canvas.width, h = canvas.height;
     const scale = clamp(fx.params[0] ?? 0.86, 0.4, 0.98);
@@ -1097,6 +1251,12 @@ audio 1 0 8 demo vol=0.8`
       case "tv": return applyTV(canvas, fx, time);
       case "3dshadow": case "shadow3d": case "roomshadow": return applyShadow3d(canvas, fx);
       case "linearblur": case "linearblur8": return applyLinearBlur(canvas, fx);
+      case "vswirl": case "swirl": return applySwirl(canvas, fx);
+      case "vpinch": case "pinch": case "spherize": return applyPinch(canvas, fx);
+      case "vwave": case "wave": return applyWave(canvas, fx);
+      case "deform": return applyDeform(canvas, fx);
+      case "gradient": case "gradmap": return applyGradient(canvas, fx);
+      case "matrix": case "colorcorrector": return applyMatrix(canvas, fx);
       default: return canvas;
     }
   }
@@ -1643,6 +1803,34 @@ audio 1 0 8 demo vol=0.8`
     state.dirty = true;
   }
 
+  async function loadTvedProjectFile(file) {
+    if (!file) return;
+    if (state.rendering) {
+      logRender("stop the render before loading another project", "warn");
+      return;
+    }
+    try {
+      const text = await file.text();
+      labSource.value = text;
+      updateLineNumbers();
+      $$(".chip[data-preset]").forEach((chip) => chip.classList.remove("is-active"));
+      const ok = setProjectFromText(text, { resetTime: true });
+      state.time = 0;
+      state.playing = false;
+      state.lastTs = 0;
+      state.lastDrawnTime = -1;
+      state.activeClipIdx = -1;
+      state.dirty = true;
+      setRenderStatus("ready");
+      setRenderProgress(0);
+      updateLabTransport();
+      logRender(`loaded project file: ${file.name}`, "ok");
+      if (ok && state.project?.media.size) labStatus.textContent = "project loaded · load its media to preview";
+    } catch (err) {
+      logRender(`could not load ${file.name}: ${err.message}`, "err");
+    }
+  }
+
   function loadMediaFile(file) {
     if (!file) return;
     if (state.rendering) { logRender("stop the render before loading new media", "warn"); return; }
@@ -1837,6 +2025,11 @@ audio 1 0 8 demo vol=0.8`
 
   $("#lab-upload")?.addEventListener("click", () => $("#lab-file")?.click());
   $("#lab-file")?.addEventListener("change", (event) => loadMediaFile(event.target.files?.[0]));
+  $("#lab-load-tved")?.addEventListener("click", () => $("#lab-tved-file")?.click());
+  $("#lab-tved-file")?.addEventListener("change", (event) => {
+    loadTvedProjectFile(event.target.files?.[0]);
+    event.target.value = "";
+  });
   $("#lab-source-reset")?.addEventListener("click", () => {
     if (state.rendering) return;
     loadDemoMedia();
@@ -1855,7 +2048,9 @@ audio 1 0 8 demo vol=0.8`
     }));
     labDrop.addEventListener("drop", (event) => {
       const file = event.dataTransfer?.files?.[0];
-      if (file) loadMediaFile(file);
+      if (!file) return;
+      if (/\.(tved|txt)$/i.test(file.name)) loadTvedProjectFile(file);
+      else loadMediaFile(file);
     });
   }
 

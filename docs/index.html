@@ -14,8 +14,8 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Space+Grotesk:wght@400;500;600;700&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="styles.css?v=20261205k">
-  <script defer src="app.js?v=20261205k"></script>
+  <link rel="stylesheet" href="styles.css?v=20261205l">
+  <script defer src="app.js?v=20261205l"></script>
 </head>
 <body>
   <a class="skip-link" href="#main">Skip to content</a>
@@ -316,6 +316,7 @@
                     <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 6 9 6-9 6V6Z" fill="currentColor"/></svg>
                     Run
                   </button>
+                  <button class="btn btn-mini btn-quiet" type="button" id="lab-load-tved">Load .tved</button>
                   <button class="btn btn-mini btn-primary" type="button" id="lab-render">
                     <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="7" fill="none" stroke="currentColor" stroke-width="1.8"/><circle cx="12" cy="12" r="3" fill="currentColor"/></svg>
                     Render video
@@ -340,7 +341,7 @@
                 <div class="stage-badge" id="lab-stage-badge">PREVIEW</div>
                 <div class="stage-drop-hint" id="lab-drop-hint">
                   <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 16V4m0 0 4 4m-4-4L8 8M4 16v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>
-                  Drop an image, video, or audio file
+                  Drop an image, video, audio, or .tved file
                 </div>
               </div>
               <div class="lab-transport">
@@ -361,6 +362,7 @@
                 </div>
                 <div class="media-actions">
                   <input id="lab-file" type="file" accept="image/*,video/*,audio/*" hidden>
+                  <input id="lab-tved-file" type="file" accept=".tved,.txt,text/plain" hidden>
                   <button class="icon-btn" type="button" id="lab-upload" aria-label="Load image, video, or audio" title="Load image, video, or audio">
                     <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7a3 3 0 0 1 3-3h10a3 3 0 0 1 3 3v10a3 3 0 0 1-3 3H7a3 3 0 0 1-3-3V7Z" fill="none" stroke="currentColor" stroke-width="1.6"/><circle cx="9" cy="9" r="1.5" fill="currentColor"/><path d="m5 17 4.5-4.5 3 3L16 12l3 3" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
                   </button>
