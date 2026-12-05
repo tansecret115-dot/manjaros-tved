@@ -14,8 +14,8 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Space+Grotesk:wght@400;500;600;700&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="styles.css?v=20261205l">
-  <script defer src="app.js?v=20261205l"></script>
+  <link rel="stylesheet" href="styles.css?v=20261205m">
+  <script defer src="app.js?v=20261205m"></script>
 </head>
 <body>
   <a class="skip-link" href="#main">Skip to content</a>
@@ -284,6 +284,11 @@
           <p class="head-note">A real parser for the tved project format runs in your browser with a canvas preview. Edit the text, load your own image, video, or audio, and press play. Audio from the media follows the project's <code>audio</code> lines, and loading a longer file automatically extends the project length. No uploads, no accounts. You can also render the preview directly to a video file in the browser and watch the render log. The native C binary remains available for final ffmpeg renders.</p>
         </div>
 
+        <div class="lab-warning" data-reveal>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4 21 20H3L12 4Z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M12 9v5m0 3v.1" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+          <div><strong>Preview approximation — not the actual tved engine.</strong> The browser lab is a JavaScript recreation, not a frame-accurate render. Complex effects, timing, colors, and audio pitch may differ. Use the native C binary for final renders.</div>
+        </div>
+
         <div class="lab-shell" data-reveal>
           <div class="lab-toolbar">
             <div class="preset-chips" role="group" aria-label="Project presets">
@@ -374,7 +379,7 @@
               <div class="lab-timeline" id="lab-timeline" aria-hidden="true">
                 <div class="lab-playhead" id="lab-playhead"></div>
               </div>
-              <p class="lab-disclaimer">This is a JavaScript recreation of the tved preview pipeline, not the native C engine. Audio comes from the loaded video or audio file and follows the project's <code>audio</code> lines. Browsers cannot open media paths from the project file, so load the source with the media button. Final renders use the C binary and ffmpeg, so some effects and pixel formats may look different.</p>
+              <p class="lab-disclaimer">This browser preview is not guaranteed to match tved's native output. It is a JavaScript recreation of the preview pipeline, not the C engine. Audio comes from the loaded video or audio file and follows the project's <code>audio</code> lines. Browsers cannot open media paths from the project file, so load the source with the media button. Use native tved + ffmpeg for accurate renders.</p>
             </div>
           </div>
           <div class="render-console">

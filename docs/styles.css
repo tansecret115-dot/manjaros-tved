@@ -817,3 +817,13 @@ input[type="range"]::-moz-range-thumb {
 #render-log .log-ok { color: var(--green); }
 #render-log .log-warn { color: var(--amber); }
 #render-log .log-err { color: #ff7c6b; }
+
+.lab-warning {
+  display: flex; align-items: flex-start; gap: 12px;
+  margin: 0 0 16px; padding: 13px 15px;
+  border: 1px solid rgba(255, 195, 90, .22); border-radius: 11px;
+  background: rgba(255, 195, 90, .055); color: var(--muted);
+  font-size: 11px; line-height: 1.65;
+}
+.lab-warning svg { width: 18px; height: 18px; flex: 0 0 auto; margin-top: 1px; color: var(--amber); }
+.lab-warning strong { color: var(--text); font-weight: 600; }
