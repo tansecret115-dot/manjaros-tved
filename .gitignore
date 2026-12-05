@@ -1,0 +1,13 @@
+# compiled binaries
+/tved
+/tved_asan
+
+# build/object files
+*.o
+
+# rendered media and tved work directories
+*.mp4
+*.mkv
+*.mov
+*.parts/
+*.tved.tui-*

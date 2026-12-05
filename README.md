@@ -1,0 +1,232 @@
+<p align="center">
+  <img src="tved-banner.svg" alt="tved — terminal video editor" width="100%">
+</p>
+
+<p align="center">
+  <strong>A tiny text-driven video editor that reads VEGAS Pro projects and renders them with ffmpeg.</strong>
+</p>
+
+---
+
+`tved` is a single-file C video editor. A project is just a text file: one line for each clip, effect, generator, and setting. That makes timelines easy to generate, diff, edit in a terminal, or keep in version control.
+
+It also includes a VEGAS-style TUI with a live preview, timeline, clip trimming, effects, media replacement, pitch control, and rendering.
+
+## Features
+
+- **Plain-text projects** — readable, scriptable, and easy to edit by hand.
+- **VEGAS `.veg` import** — tracks, clips, Pan/Crop, fades, speed, pitch, generators, and effect chains.
+- **VEGAS effects** — Color Curves, HSL, Color Corrector, Gradient Map, blurs, Threshold, Cookie Cutter, Spherize, Pinch/Punch, Mirror, Deform, Convolution, Unsharp Mask, Pixelate, TV Simulator, Film Effects, News Print, Light Rays, Border, Bump Map, Lens Flare, Crop, Timecode, and more.
+- **Audio effects** — vibrato, tremolo, echo, reverb, chorus, flanger, phaser, bitcrush, EQ, filters, and fades.
+- **Terminal timeline editor** — VEGAS-like layout, live preview, mouse and keyboard editing.
+- **Fast ffmpeg rendering** — chunked, optionally parallel, with hardware encoder support.
+- **Single C file** — no build system, no runtime dependencies beyond ffmpeg/ffprobe.
+
+## Requirements
+
+- A C compiler and `libm`
+- `ffmpeg` and `ffprobe` in `PATH`
+- For MP4 output: an ffmpeg build with `libx264` and AAC
+- Optional: ffmpeg's `rubberband` filter for high-quality pitch shifting
+- A terminal with Unicode support for the TUI
+
+## Build
+
+```sh
+cc -O2 -Wall -Wextra -o tved tved.c -lm
+```
+
+## Quick start
+
+```sh
+./tved new demo.tved
+./tved edit demo.tved
+```
+
+Render from the TUI with `R`, or directly:
+
+```sh
+./tved render demo.tved -o demo.mp4
+```
+
+Import a VEGAS project:
+
+```sh
+./tved import "project.veg" --media-dir /path/to/media -o project.tved
+```
+
+Or open the `.veg` directly in the editor:
+
+```sh
+./tved edit "project.veg" --all-media sample.mp4
+```
+
+## Project format
+
+```text
+size 1280x720
+fps 30
+rate 44100
+pitch resample
+length 6
+
+media clip clip.mp4
+
+video 1 0 4 clip in=1.5
+audio 1 0 4 clip vol=0.8
+
+text  2 0.5 3 "hello" size=64 color=yellow
+color 3 1   0.5 #ffffff opacity=0.35 blend=addition
+```
+
+Each video/audio line has a track, start time, length, and media name. Extra options control the in-point, speed, pitch, volume, placement, fades, and effects.
+
+```text
+video 2 0 3 clip in=2 x=880 y=40 w=360 h=202 opacity=0.9
+video 2 3 2 clip in=6 win=640,360,640,360 win2=640,360,2560,1440
+video 3 5 1 clip in=8 fx="mirror:1" fx="curves:..."
+```
+
+`win` is Pan/Crop in the source's own pixels: centre X, centre Y, width, height. `win2` animates to a second window over `wint` seconds.
+
+### Effects
+
+Short effects can be written directly:
+
+```text
+video 1 0 4 clip hue=180 sat=2 swirl=180,1.5 invert=1
+video 2 0 4 clip fx="tv:1" fx="vignette:0.6,0.5,0.5,0.5,0.5"
+```
+
+The generic form is:
+
+```text
+fx="NAME:numbers"
+```
+
+Effects run in the order written. Effects imported from VEGAS are written the same way, so a project is portable and editable after import.
+
+A project-wide video output effect can be added after compositing:
+
+```text
+outputfx "vignette:..."
+```
+
+Run `./tved help` for the full effect list and parameter layouts.
+
+## Commands
+
+| Command | Purpose |
+| --- | --- |
+| `tved new PROJECT` | Write an example project. |
+| `tved check PROJECT` | Validate and list clips with their numbers. |
+| `tved timeline PROJECT [WIDTH]` | Draw the timeline as text. |
+| `tved frame PROJECT TIME OUT.png` | Render one frame. |
+| `tved render PROJECT -o OUT.mp4` | Render the project. |
+| `tved edit PROJECT` | Open the terminal timeline editor. |
+| `tved import X.veg -o X.tved` | Convert a VEGAS project. |
+| `tved veginfo X.veg` | Inspect a VEGAS project's tracks, sources, and effects. |
+
+`PROJECT` can also be a `.veg` file for `render`, `check`, `frame`, and `timeline`; it is imported on the fly.
+
+## TUI keys
+
+| Key | Action |
+| --- | --- |
+| `Space` | Play / pause |
+| `J` / `K` / `L` | Reverse / stop / play |
+| `←` / `→` | Scrub one frame |
+| `Shift ←` / `Shift →` | Move the selected clip |
+| `↑` / `↓` | Choose track |
+| `Tab` / `Shift-Tab` | Next / previous clip |
+| `[` / `]` | Trim in / out to the playhead |
+| `S` | Split the selected clip at the playhead |
+| `M` | Replace the selected clip's media |
+| `F` / `X` | Add an effect / remove the last effect |
+| `P` | Set audio pitch in semitones |
+| `Del` | Delete the selected clip |
+| `+` / `-` | Zoom timeline |
+| `0` | Fit the project |
+| `Home` / `End` | Go to start / end |
+| `W` | Save |
+| `R` | Render to MP4 / MOV / MKV |
+| `Ctrl-Z` | Undo |
+| `Q` | Quit |
+
+Mouse: click the timeline to seek/select, drag clips, and use the wheel to zoom. Edits are written back to the text project, preserving comments and effect chains.
+
+## Importing VEGAS projects
+
+VEGAS projects usually contain Windows paths. Point tved at your media with one of these:
+
+```sh
+tved import project.veg --media-dir /media/clips -o project.tved
+tved import project.veg --all-media sample.mp4 -o project.tved
+tved import project.veg --media "Source Name=file.mp4" -o project.tved
+tved import project.veg -m1 first-video.mp4 -a1 first-audio.wav -o project.tved
+```
+
+Useful import options:
+
+- `--size WxH`, `--fps N`, `--ar HZ` — override project settings
+- `--limit SEC` — import only the first part of the timeline
+- `--src-offset SEC` — shift source in-points
+- `--skip-audio NAME` — leave out one source's audio
+- `--no-speed`, `--no-cutoff`, `--no-pancrop`, `--no-generators`, `--no-fx`, `--no-video`
+- `--last-in-front`, `--blend TRACK=MODE`, `--font FILE`, `--time-unit N`
+
+During import, tved reports which effects were copied. Effects it cannot reproduce are listed instead of being silently dropped.
+
+## Rendering
+
+```sh
+./tved render project.tved -o out.mp4
+./tved render project.veg --all-media clip.mp4 -o out.mp4 --size 1280x720
+./tved render project.tved -o preview.mp4 --preview
+```
+
+Common options:
+
+- `--from T --to T` — render a time range
+- `--size WxH` — output size; positions scale with it
+- `--preset NAME` — x264/x265 speed preset
+- `--crf N` — quality (lower is better; default 18)
+- `-c:v CODEC` — video encoder
+- `--vb RATE`, `--ab RATE` — bitrates for encoders without CRF
+- `--chunk SEC`, `-j N` — chunk length and parallel jobs
+- `--seek` — per-clip input seeking for media from all over a long file
+- `--no-audio`, `--keep`, `--print`
+
+## How it works
+
+1. A text project is parsed into tracks and clips.
+2. Each clip is decoded, trimmed, fitted to its rectangle, and transformed by Pan/Crop.
+3. Colour effects are baked into 3D LUTs; spatial effects become ffmpeg filter chains or precomputed remap maps.
+4. Layers are composited from back to front.
+5. Optional project-wide output effects run after compositing.
+6. ffmpeg encodes the result in chunks; the chunks are concatenated into the final file.
+
+## Notes and limitations
+
+- VEGAS import is best-effort. Unsupported VEGAS or third-party plugins are reported and skipped.
+- Some NewBlue/third-party looks are approximated by preset name because their original engines are not available.
+- Complex effect chains, especially per-pixel warps and blurs, can render slowly at high resolution.
+- `pitch rubberband` requires ffmpeg's rubberband filter; use `pitch resample` otherwise.
+- `.veg` files often reference Windows paths; use the media replacement options above.
+- The TUI is designed for a reasonably large terminal. Smaller windows still work but hide some detail.
+
+## Credits
+
+- Original **tved** by **zkmx** on Discord.
+- This repository is a modified fork maintained by **tansecret115-dot**.
+- Built around [ffmpeg](https://ffmpeg.org/).
+
+---
+
+<p align="center">
+  <img src="tved-logo.svg" alt="tved icon" width="96">
+</p>
+
+<p align="center">
+  <sub>tved is an independent project. VEGAS Pro is a trademark of Boris FX. tved is not affiliated with or endorsed by Boris FX.</sub>
+</p>
