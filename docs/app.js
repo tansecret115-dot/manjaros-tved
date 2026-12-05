@@ -298,6 +298,18 @@ media demo assets/demo-source.jpg
 
 color 1 0 8 #07080b
 video 2 0 8 demo x=0 y=0 w=640 h=360 fx="linearblur:90,0.06"
+audio 1 0 8 demo vol=0.8`,
+    roomscan: `# roomscan-style layered panels
+size 640x360
+fps 30
+length 8
+
+media demo assets/demo-source.jpg
+
+color 1 0 8 #07080b
+video 2 0 8 demo x=0 y=0 w=640 h=360 fx="linearblur:90,0.02"
+video 3 0 8 demo x=70 y=25 w=320 h=180 fx="3dshadow:0.94,2,3,1,4,0.35,0.55"
+video 4 0 8 demo x=250 y=155 w=320 h=180 fx="3dshadow:0.94,2,3,1,4,0.35,0.55" fx="linearblur:0,0.02"
 audio 1 0 8 demo vol=0.8`
   };
 
