@@ -358,7 +358,8 @@ audio 1 0 8 demo vol=0.8`
     previewW: 560,
     previewH: 315,
     rendering: false,
-    lastRenderLog: 0
+    lastRenderLog: 0,
+    activeClipIdx: -1
   };
 
   let mediaRecorder = null;
@@ -472,7 +473,7 @@ audio 1 0 8 demo vol=0.8`
         const len = Number.parseFloat(tokens[3]);
         if (!Number.isFinite(track) || !Number.isFinite(start) || !Number.isFinite(len)) continue;
         const clip = {
-          type: key, track, start, length: len,
+          type: key, track, start, length: len, idx: project.clips.length,
           name: tokens[4] || "",
           text: key === "text" ? (tokens[4] || "") : "",
           color: key === "color" ? (tokens[4] || "#ff7a18") : "#ff7a18",
@@ -568,6 +569,7 @@ audio 1 0 8 demo vol=0.8`
       updateEditorMeta();
       rebuildTimeline();
       state.lastDrawnTime = -1;
+      state.activeClipIdx = -1;
       state.dirty = true;
       syncPreviewAudio(state.time);
       return true;
@@ -746,7 +748,7 @@ audio 1 0 8 demo vol=0.8`
         case "gray": case "bw": case "blackandwhite": parts.push(`grayscale(${clamp(a || 1, 0, 1)})`); break;
         case "sepia": parts.push(`sepia(${clamp(a || 1, 0, 1)})`); break;
         case "hue": parts.push(`hue-rotate(${a}deg)`); break;
-        case "hsl": parts.push(`hue-rotate(${a}deg) saturate(${Math.max(0, b)})`); break;
+        case "hsl": parts.push(`hue-rotate(${a * 360}deg) saturate(${Math.max(0, b)}) brightness(${Math.max(0, c)})`); break;
         case "sat": parts.push(`saturate(${Math.max(0, a)})`); break;
         case "bricon": parts.push(`brightness(${clamp(1 + a, 0, 3)}) contrast(${clamp(1 + b, 0, 3)})`); break;
         case "brightness": parts.push(`brightness(${Math.max(0, 1 + a / 100)})`); break;
@@ -1145,6 +1147,29 @@ audio 1 0 8 demo vol=0.8`
     return result;
   }
 
+  function activeMediaClip(time) {
+    if (!state.project) return null;
+    let audio = null;
+    for (const clip of state.project.clips) {
+      if (time < clip.start - 1e-6 || time >= clip.start + clip.length - 1e-6) continue;
+      if (clip.type === "video") return clip;
+      if (clip.type === "audio" && !audio) audio = clip;
+    }
+    return audio;
+  }
+
+  function sourceTimeFor(time) {
+    const clip = activeMediaClip(time);
+    if (!clip) return null;
+    const inSec = Number.parseFloat(clip.opts.in ?? 0) || 0;
+    const speed = clamp(Number.parseFloat(clip.opts.speed ?? 1) || 1, 0.1, 4);
+    const el = previewAudioElement();
+    const duration = el && Number.isFinite(el.duration) ? el.duration : 0;
+    let target = inSec + Math.max(0, time - clip.start) * speed;
+    if (duration > 0) target = ((target % duration) + duration) % duration;
+    return { clip, time: target, speed };
+  }
+
   function audioClipAt(time) {
     if (!state.project) return null;
     for (const clip of state.project.clips) {
@@ -1191,6 +1216,10 @@ audio 1 0 8 demo vol=0.8`
   function syncPreviewAudio(time) {
     const el = previewAudioElement();
     if (!el) return;
+    const info = sourceTimeFor(time);
+    if (info) {
+      try { el.playbackRate = info.speed; } catch { /* ignore */ }
+    }
     const hasAudioLines = Boolean(state.project?.clips.some((c) => c.type === "audio"));
     const active = audioClipAt(time);
     let factor = active ? active.volume : hasAudioLines ? 0 : 1;
@@ -1204,12 +1233,13 @@ audio 1 0 8 demo vol=0.8`
     }
   }
 
-  function seekPreviewAudio(time) {
+  function seekPreviewAudio(time, force = false) {
     const el = previewAudioElement();
     if (!el || !Number.isFinite(el.duration) || el.duration <= 0) return;
-    const target = Math.min(time % Math.max(0.1, el.duration), Math.max(0, el.duration - 0.05));
-    if (Math.abs(el.currentTime - target) > 0.35) {
-      try { el.currentTime = target; } catch { /* not seekable yet */ }
+    const info = sourceTimeFor(time);
+    const target = info ? info.time : 0;
+    if (force || Math.abs(el.currentTime - target) > 0.35) {
+      try { el.currentTime = Math.min(target, Math.max(0, el.duration - 0.04)); } catch { /* not seekable yet */ }
     }
   }
 
@@ -1436,8 +1466,9 @@ audio 1 0 8 demo vol=0.8`
     state.playing = false;
     state.time = 0;
     state.lastDrawnTime = -1;
+    state.activeClipIdx = -1;
     state.dirty = true;
-    seekPreviewAudio(0);
+    seekPreviewAudio(0, true);
     syncPreviewAudio(0);
     drawFrame(0);
     updateLabTransport();
@@ -1531,6 +1562,11 @@ audio 1 0 8 demo vol=0.8`
         }
       }
     }
+    const mediaInfo = sourceTimeFor(state.time);
+    if (mediaInfo && mediaInfo.clip.idx !== state.activeClipIdx) {
+      state.activeClipIdx = mediaInfo.clip.idx;
+      seekPreviewAudio(state.time, true);
+    }
     const fps = state.project.fps || 30;
     const frameDue = state.lastDrawnTime < 0 || state.time - state.lastDrawnTime >= (1 / fps) * 0.85;
     if (state.dirty || (state.playing && frameDue)) {
@@ -1603,6 +1639,7 @@ audio 1 0 8 demo vol=0.8`
     updateVolumeUI();
     state.time = 0;
     state.lastDrawnTime = -1;
+    state.activeClipIdx = -1;
     state.dirty = true;
   }
 
@@ -1614,6 +1651,7 @@ audio 1 0 8 demo vol=0.8`
     state.playing = false;
     state.lastTs = 0;
     state.lastDrawnTime = -1;
+    state.activeClipIdx = -1;
     state.dirty = true;
     updateLabTransport();
 
@@ -1767,8 +1805,9 @@ audio 1 0 8 demo vol=0.8`
     if (!state.project || state.rendering) return;
     state.time = clamp(Number(labRange.value), 0, state.project.length);
     state.lastDrawnTime = -1;
+    state.activeClipIdx = -1;
     state.dirty = true;
-    seekPreviewAudio(state.time);
+    seekPreviewAudio(state.time, true);
     syncPreviewAudio(state.time);
   });
 
