@@ -288,6 +288,16 @@ media demo assets/demo-source.jpg
 
 color 1 0 8 #1c232c
 video 2 0 8 demo x=0 y=0 w=640 h=360 fx="3dshadow:0.84,2,3,1,5,0.5,0.6"
+audio 1 0 8 demo vol=0.8`,
+    scanblur: `# scan-style linear light blur
+size 640x360
+fps 30
+length 8
+
+media demo assets/demo-source.jpg
+
+color 1 0 8 #07080b
+video 2 0 8 demo x=0 y=0 w=640 h=360 fx="linearblur:90,0.06"
 audio 1 0 8 demo vol=0.8`
   };
 
@@ -982,6 +992,26 @@ audio 1 0 8 demo vol=0.8`
     return out;
   }
 
+  function applyLinearBlur(canvas, fx) {
+    const angle = (fx.params[0] ?? 90) * Math.PI / 180;
+    const amount = clamp(fx.params[1] ?? 0.05, 0, 0.5);
+    if (amount <= 0.0001) return canvas;
+    const w = canvas.width, h = canvas.height;
+    const out = makeCanvas(w, h);
+    const ctx = out.getContext("2d");
+    const reach = amount * Math.hypot(w, h);
+    const steps = 17;
+    ctx.globalCompositeOperation = "lighter";
+    ctx.globalAlpha = 1 / steps;
+    for (let i = -8; i <= 8; i++) {
+      const d = (i / 8) * reach;
+      ctx.drawImage(canvas, Math.cos(angle) * d, Math.sin(angle) * d);
+    }
+    ctx.globalCompositeOperation = "source-over";
+    ctx.globalAlpha = 1;
+    return out;
+  }
+
   function applyShadow3d(canvas, fx) {
     const w = canvas.width, h = canvas.height;
     const scale = clamp(fx.params[0] ?? 0.86, 0.4, 0.98);
@@ -1033,6 +1063,7 @@ audio 1 0 8 demo vol=0.8`
       case "film": return applyFilm(canvas, fx, time);
       case "tv": return applyTV(canvas, fx, time);
       case "3dshadow": case "shadow3d": case "roomshadow": return applyShadow3d(canvas, fx);
+      case "linearblur": case "linearblur8": return applyLinearBlur(canvas, fx);
       default: return canvas;
     }
   }
