@@ -5273,6 +5273,33 @@ static char *veg_to_tved(const char *vegfile, VegOpt *O)
         if (!replaced) fprintf(stderr, "tved: warning: no MP3/WAV audio source found in project\n");
     }
 
+    char music_override[2048] = "";
+    if (O->music_override) {
+        abs_path(O->music_override, music_override, sizeof music_override);
+        if (access(music_override, R_OK)) {
+            fprintf(stderr, "tved: music override file cannot be opened: %s\n", music_override);
+            return NULL;
+        }
+    }
+
+    /* If the project's music has no media path at all, create a synthetic media
+     * entry for --musicoverride and attach those otherwise-unusable audio events
+     * to it. This is how the Sparta remix's missing music track works. */
+    int music_mi = -1;
+    if (music_override[0]) {
+        music_mi = V.nmedia;
+        V.mname = xrealloc(V.mname, sizeof *V.mname * (size_t)(V.nmedia + 1));
+        V.mpath = xrealloc(V.mpath, sizeof *V.mpath * (size_t)(V.nmedia + 1));
+        snprintf(V.mname[music_mi], 512, "__music_override__");
+        snprintf(V.mpath[music_mi], 2048, "%s", music_override);
+        V.nmedia++;
+        for (int i = 0; i < V.nev; i++) {
+            VEv *e = &V.ev[i];
+            if (e->kind != 0 || path_of(&V, e->name) >= 0) continue;
+            snprintf(e->name, sizeof e->name, "%s", V.mname[music_mi]);
+        }
+    }
+
     /* which events are used */
     VEv **vids = malloc(sizeof(VEv *) * (size_t)(V.nev + 1)), **auds = malloc(sizeof(VEv *) * (size_t)(V.nev + 1));
     int nv = 0, na = 0;
@@ -5309,6 +5336,7 @@ static char *veg_to_tved(const char *vegfile, VegOpt *O)
     }
     for (int i = 0; i < V.nmedia; i++)
         if (!used_v[i] && (used_a[i] || is_music_path(V.mpath[i]))) { music_media[i] = 1; any_music = 1; }
+    if (music_mi >= 0) { music_media[music_mi] = 1; any_music = 1; }
 
     /* replacing sources: -mN / -aN / --all-media / --musicoverride */
     char all_media[2048] = "";
@@ -5316,12 +5344,8 @@ static char *veg_to_tved(const char *vegfile, VegOpt *O)
         abs_path(O->all_media, all_media, sizeof all_media);
         if (access(all_media, R_OK)) { fprintf(stderr, "tved: replacement file not found: %s\n", all_media); return NULL; }
     }
-    char music_override[2048] = "";
-    if (O->music_override) {
-        abs_path(O->music_override, music_override, sizeof music_override);
-        if (access(music_override, R_OK)) { fprintf(stderr, "tved: music override file cannot be opened: %s\n", music_override); return NULL; }
-        if (!any_music) fprintf(stderr, "tved: warning: --musicoverride found no music sources\n");
-    }
+    if (O->music_override && !any_music)
+        fprintf(stderr, "tved: warning: --musicoverride found no music sources\n");
     Str listing = {0};
     for (int pass = 0; pass < 2; pass++) {
         VEv **grp = pass ? auds : vids;

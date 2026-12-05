@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# Render the Sparta unextended remix with the standard test media + music override.
+# Any extra arguments are passed through to `tved render` (for example: --print).
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+TVED="$ROOT/tved"
+
+PROJECT="$ROOT/veg-lab/vegs/Sparta unextended Remix Veg TheKantapapa.veg"
+MEDIA="$ROOT/96_raw_version.56cd8830.mp4"
+MUSIC="$ROOT/veg-lab/spartaunextendedmix.mp3"
+OUT="${OUT:-$ROOT/veg-lab/vegs/Sparta unextended Remix Veg TheKantapapa.mp4}"
+
+# Override these from the shell if needed:
+#   SIZE=4096x2304 JOBS=2 ./render-sparta
+SIZE="${SIZE:-1920x1080}"
+PRESET="${PRESET:-veryfast}"
+JOBS="${JOBS:-4}"
+CHUNK="${CHUNK:-4}"
+
+if [[ ! -x "$TVED" ]]; then
+    echo "tved binary not found at $TVED (run: cc -O2 -Wall -Wextra -o tved tved.c -lm)" >&2
+    exit 1
+fi
+for f in "$PROJECT" "$MEDIA" "$MUSIC"; do
+    if [[ ! -f "$f" ]]; then
+        echo "missing file: $f" >&2
+        exit 1
+    fi
+done
+
+exec "$TVED" render "$PROJECT" \
+    --all-media "$MEDIA" \
+    --musicoverride "$MUSIC" \
+    --size "$SIZE" \
+    --preset "$PRESET" \
+    -j "$JOBS" \
+    --chunk "$CHUNK" \
+    -o "$OUT" \
+    "$@"
