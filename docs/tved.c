@@ -2053,27 +2053,29 @@ static int fx_warp_maps(const char *dir, int w, int h, const Fx *f, char *xp, ch
                 sv = cy + dy * (1 - 0.8 * f->p[0] * hh);
             } else if (f->type == FXE_RADIALPIXELATE) {
                 double lvl = fx_clamp(f->p[0], 0, 1);
-                int circular = f->ip[0] != 0;
-                double keep = 1.0 - lvl;
-                int nr = (int)lround((circular ? 30.0 : 80.0) * keep);
-                int nt = (int)lround((circular ? 320.0 : 100.0) * keep);
-                if (nr < 4) nr = 4;
-                if (nt < (circular ? 16 : 8)) nt = circular ? 16 : 8;
-                double cxp = f->p[1] * w, cyp = f->p[2] * h;
-                double px = x + 0.5 - cxp, py = y + 0.5 - cyp;
-                double rr = hypot(px, py);
-                double maxr = hypot(fmax(cxp, w - cxp), fmax(cyp, h - cyp));
-                if (maxr < 1) maxr = 1;
-                double rn = fx_clamp(rr / maxr, 0, 0.999999);
-                double th = atan2(py, px);
-                int rb = (int)(rn * nr); if (rb >= nr) rb = nr - 1;
-                int tb = (int)((th + M_PI) / (2 * M_PI) * nt);
-                if (tb < 0) tb = 0;
-                if (tb >= nt) tb = nt - 1;
-                double rq = (rb + 0.5) / nr * maxr;
-                double tq = -M_PI + (tb + 0.5) / nt * 2 * M_PI;
-                su = (cxp + rq * cos(tq)) / w;
-                sv = (cyp + rq * sin(tq)) / h;
+                if (lvl > 0.0001) {
+                    int circular = f->ip[0] != 0;
+                    double keep = 1.0 - lvl;
+                    int nr = (int)lround((circular ? 30.0 : 80.0) * keep);
+                    int nt = (int)lround((circular ? 320.0 : 100.0) * keep);
+                    if (nr < 4) nr = 4;
+                    if (nt < (circular ? 16 : 8)) nt = circular ? 16 : 8;
+                    double cxp = f->p[1] * w, cyp = f->p[2] * h;
+                    double px = x + 0.5 - cxp, py = y + 0.5 - cyp;
+                    double rr = hypot(px, py);
+                    double maxr = hypot(fmax(cxp, w - cxp), fmax(cyp, h - cyp));
+                    if (maxr < 1) maxr = 1;
+                    double rn = fx_clamp(rr / maxr, 0, 0.999999);
+                    double th = atan2(py, px);
+                    int rb = (int)(rn * nr); if (rb >= nr) rb = nr - 1;
+                    int tb = (int)((th + M_PI) / (2 * M_PI) * nt);
+                    if (tb < 0) tb = 0;
+                    if (tb >= nt) tb = nt - 1;
+                    double rq = (rb + 0.5) / nr * maxr;
+                    double tq = -M_PI + (tb + 0.5) / nt * 2 * M_PI;
+                    su = (cxp + rq * cos(tq)) / w;
+                    sv = (cyp + rq * sin(tq)) / h;
+                }
             } else if (f->type == FXE_DEFORM) {
                 /* VegPlayer's Deform shader: a Coons patch, each source found by six Newton steps */
                 double A = f->p[0], fl = f->p[1] != 0 ? 1 : 0;
@@ -2416,6 +2418,7 @@ static void effects(Str *f, Project *P, Clip *c, int w, int h, const char *workd
         case FXE_SPHERIZE:
         case FXE_PINCH:
         case FXE_RADIALPIXELATE: {
+            if (e->p[0] <= 0.0001) break;
             char xp[2400], yp[2400], ap[2400];
             if (!fx_warp_maps(workdir, w, h, e, xp, yp, ap, sizeof xp)) break;
             sa(f, "[%s];movie=", l1); fesc(f, xp);
