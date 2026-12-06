@@ -27,6 +27,7 @@ It also includes a VEGAS-style TUI with a live preview, timeline, clip trimming,
 - **VEGAS effects** — Color Curves, Levels, HSL, Color Corrector, Chroma Keyer, Gradient Map, blurs, Threshold, Cookie Cutter, Spherize, Pinch/Punch, Mirror, Deform, Convolution, Unsharp Mask, Pixelate, Radial Pixelate, Add Noise, Min and Max, Layer Dimensionality, Defocus, AutoLooks (approximate), TV Simulator, Film Effects, News Print, Light Rays, Border, Bump Map, Lens Flare, Crop, Timecode, and more.
 - **NewBlue effects** — AE Ghost, AE Line Drawing, LE Glow Pro, ME Wiggle, V4 Fish Eye, and AE DuoChrome.
 - **Keyframed effect import** — `--enable-extra-keyframes` samples animated OFX blur, HSL, spherize, invert, and brightness/contrast effects into short interpolated segments.
+- **Third-party import approximations** — NewBlue, Sapphire, Boris FX, Red Giant, and HitFilm plugins map to the closest native tved effect instead of being dropped.
 - **3D Shadow** — a floor-level shadow/extrusion card for layered roomscan-style panels.
 - **Audio effects** — vibrato, tremolo, echo, reverb, chorus, flanger, phaser, bitcrush, EQ, filters, and fades.
 - **Terminal timeline editor** — VEGAS-like layout, live preview, mouse and keyboard editing.
