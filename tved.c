@@ -3678,6 +3678,7 @@ static const char *G_MEDIA = "b28f2d5d-230f-11d2-86af-00c04f8edb8a";
 static const uint8_t SOLID_GEN[16] = {0xfc,0x0d,0xdd,0xd9,0x4f,0x27,0xa7,0x45,0xb8,0x74,0x3d,0x2b,0xcf,0xa6,0x1f,0xe9};
 static const uint8_t TEXT_GEN[16] = {0x9d,0x78,0xe8,0x0f,0x47,0x0c,0x2a,0x44,0xaf,0xb0,0x0d,0xaf,0x97,0x66,0x93,0x17};
 static const char *NEW_SOLID_ID = "{Svfx:com.vegascreativesoftware:solidcolor}";
+static const char *OLD_SOLID_ID = "{Svfx:com.sonycreativesoftware:solidcolor}"; /* Sony-era solid colour source */
 static const uint8_t NOISE_NAME[6] = {0xce,0x30,0xa4,0x30,0xba,0x30};          /* ノイズ in UTF-16LE */
 static const uint8_t MEDIA_ID_MARK[12] = {0xff,0xff,0xff,0xff,0,0,0,0,1,0,0,0};
 static const uint8_t PRESET_MARK[12] = {0x0b,0,0,0,0x06,0x01,0,0,1,0,0,0};
@@ -5032,6 +5033,7 @@ static int media_cb(Veg *V, const char *g, size_t o, size_t sz, int isl, void *c
             memset(&G, 0, sizeof G);
             G.id = rd32(m + 12);
             const uint8_t *ns = mem_find_u16_last(b, bl, NEW_SOLID_ID);
+            if (!ns) ns = mem_find_u16_last(b, bl, OLD_SOLID_ID);
             if (mem_find(b, bl, SOLID_GEN, 16)) {
                 const uint8_t *j = mem_find(b, bl, PRESET_MARK, 12);
                 if (j && (size_t)(j - b) + 16 <= bl) {
