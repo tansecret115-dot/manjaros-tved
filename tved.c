@@ -198,7 +198,7 @@ enum {
     FXE_SHADOW3D,
     /* legacy tved effects, kept so older projects and the short text options still work */
     FXE_SWIRL_DEG, FXE_BULGE, FXE_WAVE_PIX, FXE_SHARPEN, FXE_UNSHARP, FXE_PIXELATE,
-    FXE_RADIALPIXELATE, FXE_ADDNOISE, FXE_MINMAX, FXE_LAYERDIM, FXE_MIRROR, FXE_FLIP, FXE_EDGES, FXE_CONV
+    FXE_RADIALPIXELATE, FXE_ADDNOISE, FXE_MINMAX, FXE_LAYERDIM, FXE_LINESYNC, FXE_MIRROR, FXE_FLIP, FXE_EDGES, FXE_CONV
 };
 #define FX_MAXP 512
 enum {
@@ -827,6 +827,10 @@ static int fx_parse(Project *P, int ln, Clip *c, const char *s)
         q[0] = fx_clamp(q[1], 0.01, 1);
         q[1] = fx_clamp(q[2], 0.01, 1);
         f->ip[1] = q[3] != 0;
+    }
+    else if (!strcmp(n, "linesync") || !strcmp(n, "line_sync")) {
+        f->type = FXE_LINESYNC;
+        q[0] = nv > 0 ? fx_clamp(q[0], 0, 1) : 1;
     }
     else if (!strcmp(n, "layerdim") || !strcmp(n, "layerdimensionality")) {
         f->type = FXE_LAYERDIM;
@@ -2705,6 +2709,14 @@ static void effects(Str *f, Project *P, Clip *c, int w, int h, const char *workd
                l5, l4, l5, lvl, l6, l6, 64 * lvl, 64 * lvl, 64 * lvl, l7, l7, l3);
             break;
         }
+        case FXE_LINESYNC: {
+            double sync = fx_clamp(e->p[0], 0, 1);
+            if (sync >= 0.9999) break;
+            /* Provided TV line-sync displacement curve.  Y is the scanline,
+             * N is the frame number, and W is the layer width. */
+            sa(f, ",format=yuv444p16le,geq='p(mod(mod(X+(1-%.9f)*2*(sin(Y/50+N*0.28)*(13-Y/70)+sin(Y/45-N*0.33)*(12.1-Y/75)+sin(Y/40+N*0.38)*(11.2-Y/80)+sin(Y/35-N*0.43)*(10.3-Y/85)+sin(Y/30+N*0.48)*(9.4-Y/90)+sin(Y/25-N*0.53)*(8.5-Y/95)+sin(Y/20+N*0.58)*(7.6-Y/100)+sin(Y/15-N*0.63)*(6.7-Y/105)+sin(Y/11+N*0.68)*(5.8-Y/110)+sin(Y/8-N*0.73)*(4.9-Y/115)+sin(Y/5+N*0.78)*(4.0-Y/120)+sin(Y/3-N*0.85)*(3.0-Y/125)),W)+W,W),Y)',format=yuv420p", sync);
+            break;
+        }
         case FXE_LAYERDIM: {
             int st = e->ip[0];
             if (st <= 0) break;   /* glow-only / emboss-only is not rendered yet */
@@ -4336,6 +4348,11 @@ static void ofx_effect(VFx *v, const char *id, const char *preset, const OfxPara
         v->prm[6] = 1; v->prm[7] = 0; v->prm[8] = 0; v->prm[9] = 0;
         return;
     }
+    if (ci_contains(id, ":tvsimulator")) {
+        v->type = FXE_TV;
+        v->ip[0] = 0;
+        return;
+    }
     if (ci_contains(id, ":addnoise")) {
         v->type = FXE_ADDNOISE;
         v->prm[0] = ofx_get(ps, np, "NoiseLevel", 0.5);
@@ -5929,6 +5946,7 @@ static const char *vfx_type_name(int t)
     case FXE_ADDNOISE: return "Add Noise";
     case FXE_MINMAX: return "Min and Max";
     case FXE_LAYERDIM: return "Layer Dimensionality";
+    case FXE_LINESYNC: return "Line Sync";
     case FXE_CONV: return "Convolution Kernel";
     case FXE_UNSHARP: return "Unsharp Mask";
     default: return "effect";
@@ -6026,6 +6044,9 @@ static void emit_vfx(Str *b, const VFx *v)
         sa(b, " fx=\"layerdim:%d,%.9g,%.9g,%.9g,%d,%.9g,%.9g,%.9g,%.9g,%d\"",
            v->ip[0], v->prm[0], v->prm[1], v->prm[2], v->ip[1], v->prm[6],
            v->prm[3], v->prm[4], v->prm[5], v->ip[2]);
+        break;
+    case FXE_LINESYNC:
+        sa(b, " fx=\"linesync:%.9g\"", v->prm[0]);
         break;
     case FXE_CURVES:
         sa(b, " fx=\"curves:");
@@ -7018,6 +7039,7 @@ static void usage(void)
          "    minmax=MAX,H_RANGE,V_RANGE,CIRCULAR  VEGAS Min and Max\n"
          "    layerdim=SHADOW_TYPE,HEIGHT,BLUR,OPACITY,GLOW,GLOW_AMOUNT,R,G,B,DIRECTION\n"
          "    defocus=RADIUS  Defocus/bloom approximation\n"
+         "    linesync=SYNC   VEGAS TV line-sync displacement (0 = full, 1 = clean)\n"
          "\n"
          "audio effects (audio and av clips):\n"
          "  vibrato=HZ[,DEPTH]   pitch wobble (e.g. 6,0.5)       tremolo=HZ[,DEPTH]  volume wobble\n"
