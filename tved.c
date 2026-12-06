@@ -198,7 +198,7 @@ enum {
     FXE_SHADOW3D,
     /* legacy tved effects, kept so older projects and the short text options still work */
     FXE_SWIRL_DEG, FXE_BULGE, FXE_WAVE_PIX, FXE_SHARPEN, FXE_UNSHARP, FXE_PIXELATE,
-    FXE_RADIALPIXELATE, FXE_MIRROR, FXE_FLIP, FXE_EDGES, FXE_CONV
+    FXE_RADIALPIXELATE, FXE_ADDNOISE, FXE_MIRROR, FXE_FLIP, FXE_EDGES, FXE_CONV
 };
 #define FX_MAXP 512
 typedef struct {
@@ -797,6 +797,15 @@ static int fx_parse(Project *P, int ln, Clip *c, const char *s)
         double d[4] = {0.5, 0.5, 0.5, 0};
         for (int k = 0; k < 4; k++) q[k] = nv > k ? q[k] : d[k];
         f->ip[0] = (int)fx_clamp(q[3], 0, 1);
+    }
+    else if (!strcmp(n, "addnoise") || !strcmp(n, "noiseadd")) {
+        f->type = FXE_ADDNOISE;
+        double d[4] = {0.5, 0, 0, 1};
+        for (int k = 0; k < 4; k++) q[k] = nv > k ? q[k] : d[k];
+        q[0] = fx_clamp(q[0], 0, 1);
+        f->ip[0] = q[1] != 0;
+        f->ip[1] = q[2] != 0;
+        f->ip[2] = q[3] != 0;
     }
     else if (!strcmp(n, "vpixelate")) {
         f->type = FXE_PIXELATE; f->ip[0] = 1;
@@ -2327,7 +2336,7 @@ static void effects(Str *f, Project *P, Clip *c, int w, int h, const char *workd
             continue;
         }
         Fx *e = &c->fx[i];
-        char l1[48], l2[48], l3[48], l4[48];
+        char l1[48], l2[48], l3[48], l4[48], l5[48], l6[48], l7[48];
         fx_label(l1, sizeof l1, lbl, idx, "");
         fx_label(l2, sizeof l2, lbl, idx, "x");
         fx_label(l3, sizeof l3, lbl, idx, "y");
@@ -2601,6 +2610,36 @@ static void effects(Str *f, Project *P, Clip *c, int w, int h, const char *workd
                l3, fx_clamp(e->p[2], 0, 1), fx_clamp(e->p[3], 0, 1), fx_clamp(e->p[4], 0, 1), l4);
             sa(f, "[%s][%s]blend=all_mode=screen:all_opacity=%.4f,format=rgba", l2, l4, strength);
             sfree(&m);
+            break;
+        }
+        case FXE_ADDNOISE: {
+            double lvl = fx_clamp(e->p[0], 0, 1);
+            if (lvl <= 0.0001) break;
+            int mono = e->ip[0] != 0, gauss = e->ip[1] != 0, animate = e->ip[2] != 0;
+            double amp = gauss ? 0.50 : 1.27;
+            char flags[8] = "";
+            if (animate) strcat(flags, "t");
+            if (!gauss) strcat(flags, flags[0] ? "+u" : "u");
+            fx_label(l1, sizeof l1, lbl, idx, "n0");
+            fx_label(l2, sizeof l2, lbl, idx, "n1");
+            fx_label(l3, sizeof l3, lbl, idx, "n2");
+            fx_label(l4, sizeof l4, lbl, idx, "n3");
+            fx_label(l5, sizeof l5, lbl, idx, "n4");
+            fx_label(l6, sizeof l6, lbl, idx, "n5");
+            fx_label(l7, sizeof l7, lbl, idx, "n6");
+            sa(f, ",format=rgba,split[%s][%s];[%s]alphaextract[%s];"
+                  "[%s]format=gbrp,lutrgb=r='val*0.25':g='val*0.25':b='val*0.25'[%s];",
+               l1, l2, l2, l3, l1, l4);
+            sa(f, "color=c=gray:s=%dx%d:r=%g,format=%s,noise=alls=100", w, h, P->fps, mono ? "gray" : "gbrp");
+            if (flags[0]) sa(f, ":allf=%s", flags);
+            sa(f, ",lutrgb=r='clip((val-128)*%.4f+64,0,128)'"
+                  ":g='clip((val-128)*%.4f+64,0,128)'"
+                  ":b='clip((val-128)*%.4f+64,0,128)'", amp, amp, amp);
+            if (mono) sa(f, ",format=gray");
+            sa(f, ",format=gbrp[%s];[%s][%s]blend=all_mode=addition:all_opacity=%.6f:shortest=1[%s];"
+                  "[%s]lutrgb=r='clip((val-%.6f)*4,0,255)':g='clip((val-%.6f)*4,0,255)':"
+                  "b='clip((val-%.6f)*4,0,255)',format=gbrp[%s];[%s][%s]alphamerge",
+               l5, l4, l5, lvl, l6, l6, 64 * lvl, 64 * lvl, 64 * lvl, l7, l7, l3);
             break;
         }
         case FXE_BORDER: {
@@ -4048,6 +4087,15 @@ static void ofx_effect(VFx *v, const char *id, const char *preset, const OfxPara
             fabs(v->prm[4] - 1) < 1e-9) v->type = VFX_NOOP;
         return;
     }
+    if (ci_contains(id, ":addnoise")) {
+        v->type = FXE_ADDNOISE;
+        v->prm[0] = ofx_get(ps, np, "NoiseLevel", 0.5);
+        v->ip[0] = ofx_get(ps, np, "Monochromatic", 0) != 0;
+        v->ip[1] = ofx_get(ps, np, "GaussianNoise", 0) != 0;
+        v->ip[2] = ofx_get(ps, np, "Animate", 1) != 0;
+        if (v->prm[0] <= 0.0001) v->type = VFX_NOOP;
+        return;
+    }
     if (ci_contains(id, ":radialpixelate")) {
         v->type = FXE_RADIALPIXELATE;
         v->prm[0] = ofx_get(ps, np, "Level", ofx_get(ps, np, "Strength", 0.5));
@@ -5464,6 +5512,7 @@ static const char *vfx_type_name(int t)
     case FXE_MIRROR: return "Mirror";
     case FXE_FLIP: return "Flip";
     case FXE_RADIALPIXELATE: return "Radial Pixelate";
+    case FXE_ADDNOISE: return "Add Noise";
     case FXE_CONV: return "Convolution Kernel";
     case FXE_UNSHARP: return "Unsharp Mask";
     default: return "effect";
@@ -5550,6 +5599,9 @@ static void emit_vfx(Str *b, const VFx *v)
         break;
     case FXE_RADIALPIXELATE:
         sa(b, " fx=\"radialpixelate:%.9g,%.9g,%.9g,%d\"", v->prm[0], v->prm[1], v->prm[2], v->ip[0]);
+        break;
+    case FXE_ADDNOISE:
+        sa(b, " fx=\"addnoise:%.9g,%d,%d,%d\"", v->prm[0], v->ip[0], v->ip[1], v->ip[2]);
         break;
     case FXE_CURVES:
         sa(b, " fx=\"curves:");
@@ -6422,6 +6474,7 @@ static void usage(void)
          "    timecode=FORMAT,HALIGN,VALIGN,WIDTH,HEIGHT   event timecode overlay\n"
          "    vpixelate=BX,BY  Vegas pixel blocks     film=0..7  Film Effects / NewBlue film looks\n"
          "    radialpixelate=LEVEL,CX,CY,TYPE  radial (0) / concentric (1) pixelate\n"
+         "    addnoise=LEVEL,MONO,GAUSSIAN,ANIMATE  VEGAS Add Noise (LEVEL 0..1)\n"
          "\n"
          "audio effects (audio and av clips):\n"
          "  vibrato=HZ[,DEPTH]   pitch wobble (e.g. 6,0.5)       tremolo=HZ[,DEPTH]  volume wobble\n"
