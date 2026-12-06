@@ -201,6 +201,14 @@ enum {
     FXE_RADIALPIXELATE, FXE_ADDNOISE, FXE_MINMAX, FXE_LAYERDIM, FXE_MIRROR, FXE_FLIP, FXE_EDGES, FXE_CONV
 };
 #define FX_MAXP 512
+enum {
+    VKF_AMOUNT, VKF_AMOUNT1, VKF_ANGLE, VKF_HUE, VKF_SAT, VKF_LUM,
+    VKF_CX, VKF_CY, VKF_BRIGHT, VKF_CONTRAST,
+    VKF_P0, VKF_P1, VKF_P2, VKF_P3, VKF_P4
+};
+
+typedef struct { int field, n; double t[16], v[16]; } VFxKey;
+
 typedef struct {
     int type;
     double p[FX_MAXP];
@@ -3896,6 +3904,7 @@ typedef struct {
     char plugin[40];                 /* GUID */
     char preset[256];                /* preset name / OFX id */
     char name[256];                  /* printable name */
+    VFxKey key[6]; int nkey;
     double amount, hue, sat, lum, bright, contrast, a, b;
     int invert, desat;
     double angle, cx, cy;
@@ -3981,6 +3990,7 @@ typedef struct {
     VKey *pc; int npc, pcw, pch;
     VFx *fx; int nfx;
     int seq;                             /* file order, for stable sorts */
+    int split_pc;                        /* pc was sampled for a keyframe segment */
 } VEv;
 
 typedef struct { int has, shadow; double x, y, w, h, sh_dx, sh_dy, sh_blur, sh_op; } VTm;
@@ -4070,6 +4080,58 @@ static void vfx_defaults(VFx *v)
     v->amount = 1; v->sat = 1; v->lum = 1;
 }
 
+static void vfx_capture_key(VFx *v, int field, const OfxParam *p)
+{
+    if (!p || p->nk <= 1 || v->nkey >= 6) return;
+    VFxKey *k = &v->key[v->nkey++];
+    k->field = field;
+    k->n = p->nk < 16 ? p->nk : 16;
+    for (int i = 0; i < k->n; i++) {
+        k->t[i] = p->kt[i];
+        k->v[i] = p->kv[i];
+    }
+}
+
+static double g_key_fps = 25.0;
+
+static double vfx_key_at(const VFxKey *k, double t)
+{
+    if (k->n <= 0) return 0;
+    double f = g_key_fps > 1e-6 ? g_key_fps : 25.0;
+    double t0 = k->t[0] / f, tn = k->t[k->n - 1] / f;
+    if (t <= t0) return k->v[0];
+    if (t >= tn) return k->v[k->n - 1];
+    int i = 0;
+    while (i + 1 < k->n && k->t[i + 1] / f < t) i++;
+    double a = k->t[i] / f, b = k->t[i + 1] / f;
+    double d = b - a;
+    if (d < 1e-9) return k->v[i + 1];
+    double u = (t - a) / d;
+    return k->v[i] + (k->v[i + 1] - k->v[i]) * u;
+}
+
+static void vfx_apply_key(VFx *v, const VFxKey *k, double t)
+{
+    double x = vfx_key_at(k, t);
+    switch (k->field) {
+    case VKF_AMOUNT: v->amount = x; break;
+    case VKF_AMOUNT1: v->prm[1] = x; break;
+    case VKF_ANGLE: v->angle = x; break;
+    case VKF_HUE: v->hue = x; break;
+    case VKF_SAT: v->sat = x; break;
+    case VKF_LUM: v->lum = x; break;
+    case VKF_CX: v->cx = x; break;
+    case VKF_CY: v->cy = x; break;
+    case VKF_BRIGHT: v->bright = x; break;
+    case VKF_CONTRAST: v->contrast = x; break;
+    case VKF_P0: v->prm[0] = x; break;
+    case VKF_P1: v->prm[1] = x; break;
+    case VKF_P2: v->prm[2] = x; break;
+    case VKF_P3: v->prm[3] = x; break;
+    case VKF_P4: v->prm[4] = x; break;
+    }
+}
+
 /* Legacy DXT effect: header 0x38, preset name (UTF-16, byte length @0x34), then parameters. */
 static size_t dxt_param_off(const uint8_t *b, size_t bl)
 {
@@ -4124,9 +4186,12 @@ static void lab_or_blur_ofx(VFx *v, const char *id, const OfxParam *ps, int np)
         v->type = VFX_LINEARBLUR;
         v->angle = ofx_get(ps, np, "Angle", 0);
         v->amount = ofx_get(ps, np, "Amount", 0.05);
+        vfx_capture_key(v, VKF_ANGLE, ofx_find(ps, np, "Angle"));
+        vfx_capture_key(v, VKF_AMOUNT, ofx_find(ps, np, "Amount"));
     } else if (ci_contains(id, ":radialblur")) {
         v->type = VFX_RADIALBLUR;
         v->amount = ofx_get(ps, np, "Amount", 0.1);
+        vfx_capture_key(v, VKF_AMOUNT, ofx_find(ps, np, "Amount"));
         const OfxParam *c = ofx_find(ps, np, "Center");
         v->cx = c && c->nv >= 2 ? c->v[0] : 0.5;
         v->cy = c && c->nv >= 2 ? 1.0 - c->v[1] : 0.5;
@@ -4138,11 +4203,16 @@ static void lab_or_blur_ofx(VFx *v, const char *id, const OfxParam *ps, int np)
         v->prm[2] = c && c->nv >= 2 ? 1.0 - c->v[1] : 0.5;
         v->prm[3] = ofx_get(ps, np, "ScalingHorizontal", 1);
         v->prm[4] = ofx_get(ps, np, "ScalingVertical", 1);
+        vfx_capture_key(v, VKF_P0, ofx_find(ps, np, "Amount"));
+        vfx_capture_key(v, VKF_P3, ofx_find(ps, np, "ScalingHorizontal"));
+        vfx_capture_key(v, VKF_P4, ofx_find(ps, np, "ScalingVertical"));
         if (v->prm[0] == 0) v->type = VFX_NOOP;
     } else if (ci_contains(id, ":gaussianblur")) {
         v->type = VFX_GAUSSBLUR;
         v->amount = ofx_get(ps, np, "HorizontalRange", 0);
         v->prm[1] = ofx_get(ps, np, "VerticalRange", 0);
+        vfx_capture_key(v, VKF_AMOUNT, ofx_find(ps, np, "HorizontalRange"));
+        vfx_capture_key(v, VKF_AMOUNT1, ofx_find(ps, np, "VerticalRange"));
         if (v->amount <= 0 && v->prm[1] <= 0) v->type = VFX_NOOP;
     }
 }
@@ -4235,6 +4305,14 @@ static void ofx_effect(VFx *v, const char *id, const char *preset, const OfxPara
         v->prm[0] = ofx_get(ps, np, "HorizontalRange", 0.08);
         v->prm[1] = ofx_get(ps, np, "VerticalRange", 0.08);
         v->ip[1] = ofx_get(ps, np, "CircularAreaProcessing", 0) != 0;
+        return;
+    }
+    if (ci_contains(id, ":saturationadjust")) {
+        v->type = VFX_HSL;
+        v->hue = 0;
+        v->sat = ofx_get(ps, np, "Saturation", ofx_get(ps, np, "Amount", 1));
+        v->lum = 1;
+        if (fabs(v->sat - 1) < 1e-6) v->type = VFX_NOOP;
         return;
     }
     if (ci_contains(id, ":sharpen")) {
@@ -4362,10 +4440,15 @@ static void ofx_effect(VFx *v, const char *id, const char *preset, const OfxPara
         v->hue = ofx_get(ps, np, "AddToHue", 0);
         v->sat = ofx_get(ps, np, "Saturation", 1);
         v->lum = ofx_get(ps, np, "Luminance", 1);
+        vfx_capture_key(v, VKF_HUE, ofx_find(ps, np, "AddToHue"));
+        vfx_capture_key(v, VKF_SAT, ofx_find(ps, np, "Saturation"));
+        vfx_capture_key(v, VKF_LUM, ofx_find(ps, np, "Luminance"));
         if (fabs(v->hue) < 1e-9 && fabs(v->sat - 1) < 1e-9 && fabs(v->lum - 1) < 1e-9) v->type = VFX_NOOP;
     } else if (ci_contains(id, ":invert")) {
         v->type = VFX_INVERT;
         v->amount = ofx_get(ps, np, "Amount", ofx_get(ps, np, "Blend", ofx_get(ps, np, "BlendAmount", 1)));
+        vfx_capture_key(v, VKF_AMOUNT, ofx_find(ps, np, "Amount"));
+        vfx_capture_key(v, VKF_AMOUNT, ofx_find(ps, np, "BlendAmount"));
     } else if (ci_contains(id, ":channelblend")) {
         static const char *OUT[3] = { "RED", "GREEN", "BLUE" }, *IN[4] = { "R", "G", "B", "Offset" };
         int norm = ofx_get(ps, np, "Normalize", 0) != 0;
@@ -4386,6 +4469,8 @@ static void ofx_effect(VFx *v, const char *id, const char *preset, const OfxPara
     } else if (ci_contains(id, ":blackandwhite") || ci_contains(id, ":monochrome") || ci_contains(id, ":grayscale")) {
         v->type = VFX_GRAYSCALE;
         v->amount = ofx_get(ps, np, "Amount", ofx_get(ps, np, "Blend", 1));
+        vfx_capture_key(v, VKF_AMOUNT, ofx_find(ps, np, "Amount"));
+        vfx_capture_key(v, VKF_AMOUNT, ofx_find(ps, np, "BlendAmount"));
     } else if (ci_contains(id, ":sepia")) {
         v->type = VFX_SEPIA;
         v->amount = ofx_get(ps, np, "Amount", ofx_get(ps, np, "Blend", 1));
@@ -4402,6 +4487,8 @@ static void ofx_effect(VFx *v, const char *id, const char *preset, const OfxPara
         v->type = VFX_BRICON;
         v->bright = ofx_get(ps, np, "Brightness", 0);
         v->contrast = ofx_get(ps, np, "Contrast", 0);
+        vfx_capture_key(v, VKF_BRIGHT, ofx_find(ps, np, "Brightness"));
+        vfx_capture_key(v, VKF_CONTRAST, ofx_find(ps, np, "Contrast"));
     } else if (ci_contains(id, ":labadjust") || ci_contains(id, ":linearblur") || ci_contains(id, ":radialblur") ||
                ci_contains(id, ":gaussianblur") || ci_contains(id, ":spherize")) {
         lab_or_blur_ofx(v, id, ps, np);
@@ -4485,6 +4572,92 @@ static void ofx_effect(VFx *v, const char *id, const char *preset, const OfxPara
         v->type = fabs(r) + fabs(g) + fabs(bb) < 1e-6 ? VFX_NOOP : VFX_COLORCORR;
         for (int i = 0; i < 12; i++) v->mtx[i] = i % 5 == 0 ? 1.0f : 0.0f;
         v->mtx[3] = (float)(r * 0.5); v->mtx[7] = (float)(g * 0.5); v->mtx[11] = (float)(bb * 0.5);
+    } else if (ci_contains(id, "newblue.elimageMapper")) {
+        v->type = FXE_WAVE;
+        v->prm[0] = 2; v->prm[1] = 1; v->prm[2] = 0.015; v->prm[3] = 0.015;
+        if (ci_contains(preset, "streak")) v->prm[3] = 0.04;
+    } else if (ci_contains(id, "newblue.stcoloredpencil")) {
+        v->type = FXE_LINEDRAW;
+        v->ip[0] = 0; v->prm[0] = v->prm[1] = v->prm[2] = 1; v->prm[3] = 0.6;
+    } else if (ci_contains(id, "newblue.elactivacamera")) {
+        v->type = FXE_WIGGLE;
+        v->prm[0] = 25; v->prm[1] = 1.2; v->prm[2] = 0.8;
+    } else if (ci_contains(id, "newblue.fidreamglow")) {
+        v->type = FXE_GLOW;
+        v->prm[0] = 0.08; v->prm[1] = 0.8; v->prm[2] = 0;
+        v->prm[3] = 0.8; v->prm[4] = 0.9; v->prm[5] = 1;
+        v->prm[6] = 0.8; v->prm[7] = 0; v->prm[8] = 0.2; v->prm[9] = 0;
+    } else if (ci_contains(id, "newblue.fifilmcamera")) {
+        v->type = FXE_WIGGLE;
+        v->prm[0] = 35; v->prm[1] = 2.0; v->prm[2] = 1.5;
+    } else if (ci_contains(id, "newblue.fefilm") || ci_contains(id, "newblue.fifilm") ||
+               ci_contains(id, "newblue.fefilmpro") || ci_contains(id, "newblue.fifilmcolor")) {
+        v->type = FXE_FILM;
+        v->prm[0] = ci_contains(preset, "home") || ci_contains(preset, "worn") ? 3 :
+                    ci_contains(preset, "unusable") ? 1 : 0;
+    } else if (ci_contains(id, "genarts.sapphire.stylize.s_zebrafy")) {
+        v->type = FXE_EDGES;
+    } else if (ci_contains(id, "genarts.sapphire.distort.s_shake")) {
+        v->type = FXE_WIGGLE;
+        v->prm[0] = 30; v->prm[1] = 1.5; v->prm[2] = 0.9;
+    } else if (ci_contains(id, "genarts.sapphire.distort.s_warp")) {
+        v->type = FXE_SWIRL_DEG;
+        v->prm[0] = 24; v->prm[1] = 1;
+    } else if (ci_contains(id, "genarts.sapphire.stylize.s_bandpass")) {
+        v->type = FXE_EDGES;
+    } else if (ci_contains(id, "genarts.sapphire.adjust.s_threshold")) {
+        v->type = FXE_THRESHOLD; v->prm[0] = 0.5;
+    } else if (ci_contains(id, "genarts.sapphire.stylize.s_tvdamage") ||
+               ci_contains(id, "genarts.sapphire.stylize.s_psykostripes")) {
+        v->type = FXE_TV;
+    } else if (ci_contains(id, "genarts.sapphire.stylize.s_technicolor")) {
+        v->type = FXE_SEPIA; v->amount = 1;
+    } else if (ci_contains(id, "genarts.sapphire.blursharpen.s_blurmotion")) {
+        v->type = FXE_LINEARBLUR;
+        v->prm[0] = 0; v->prm[1] = 0.06;
+    } else if (ci_contains(id, "genarts.sapphire")) {
+        v->type = FXE_COLORCORR;
+        for (int i = 0; i < 12; i++) v->mtx[i] = i % 5 == 0 ? 1.0f : 0.0f;
+        v->mtx[0] = v->mtx[5] = v->mtx[10] = 1.05f;
+    } else if (ci_contains(id, "borisfx:bcc3unsharp") || ci_contains(id, "borisfx:bcc3unsharp_mask")) {
+        v->type = FXE_UNSHARP; v->prm[0] = 1; v->prm[1] = 0.025; v->prm[2] = 0;
+    } else if (ci_contains(id, "borisfx:bcc_lens_correction")) {
+        v->type = FXE_FISHEYE; v->prm[0] = 0.35; v->prm[1] = 0.5; v->prm[2] = 0.5;
+    } else if (ci_contains(id, "borisfx:bcc3displacement_map")) {
+        v->type = FXE_SWIRL_DEG; v->prm[0] = 22; v->prm[1] = 1;
+    } else if (ci_contains(id, "borisfx:bcc4led")) {
+        v->type = FXE_GLOW;
+        v->prm[0] = 0.08; v->prm[1] = 0.8; v->prm[2] = 1; v->prm[3] = v->prm[4] = v->prm[5] = 1;
+        v->prm[6] = 1; v->prm[7] = 0; v->prm[8] = 0; v->prm[9] = 0;
+    } else if (ci_contains(id, "borisfx:bcc_pin_art_3d")) {
+        v->type = FXE_EDGES;
+    } else if (ci_contains(id, "borisfx:bcc4prism")) {
+        v->type = FXE_LENSFLARE;
+        v->prm[0] = v->prm[1] = v->prm[2] = 1; v->prm[3] = 0.5; v->prm[4] = -0.5;
+        v->prm[5] = 0; v->prm[6] = 0; v->prm[7] = 0.5; v->prm[8] = 1; v->prm[9] = 1; v->prm[10] = 0;
+    } else if (ci_contains(id, "borisfx:bcc3clouds")) {
+        v->type = FXE_GLOW;
+        v->prm[0] = 0.12; v->prm[1] = 0.6; v->prm[6] = 1;
+    } else if (ci_contains(id, "borisfx:bcc3twirl")) {
+        v->type = FXE_SWIRL_DEG; v->prm[0] = 35; v->prm[1] = 1;
+    } else if (ci_contains(id, "borisfx")) {
+        v->type = FXE_COLORCORR;
+        for (int i = 0; i < 12; i++) v->mtx[i] = i % 5 == 0 ? 1.0f : 0.0f;
+    } else if (ci_contains(id, "redgiantsoftware.universe_stylize_vhs") ||
+               ci_contains(id, "redgiantsoftware.universe_stylize_glitch")) {
+        v->type = FXE_TV;
+    } else if (ci_contains(id, "redgiantsoftware.universe_stylize_retrograde")) {
+        v->type = FXE_FILM; v->prm[0] = 3;
+    } else if (ci_contains(id, "redgiantsoftware.universe_stylize_carousel")) {
+        v->type = FXE_GAUSSBLUR; v->prm[0] = v->prm[1] = 6;
+    } else if (ci_contains(id, "redgiantsoftware")) {
+        v->type = FXE_COLORCORR;
+        for (int i = 0; i < 12; i++) v->mtx[i] = i % 5 == 0 ? 1.0f : 0.0f;
+    } else if (ci_contains(id, "fxhome.hitfilm.tvdmage") || ci_contains(id, "fxhome.hitfilm.tvdamage")) {
+        v->type = FXE_TV;
+    } else if (ci_contains(id, "newblue")) {
+        v->type = FXE_COLORCORR;
+        for (int i = 0; i < 12; i++) v->mtx[i] = i % 5 == 0 ? 1.0f : 0.0f;
     } else {
         v->type = VFX_UNKNOWN;
     }
@@ -4613,6 +4786,13 @@ static void parse_vfx_one(const uint8_t *b, size_t bl, VFx *v)
             double *q = v->prm;
             q[0] = q[1] = q[2] = 1; q[3] = 0.5; q[4] = -0.5;
             q[5] = 0; q[6] = 0; q[7] = 0.5; q[8] = 1; q[9] = 1; q[10] = 0;
+        } else if (!strcmp(plug, "784ac605-39d0-4aa0-9cef-1bd943ba4442")) {
+            v->type = FXE_FISHEYE;
+            v->prm[0] = 0.6; v->prm[1] = 0.5; v->prm[2] = 0.5;
+        } else if (!strcmp(plug, "cc3eeb08-c381-4421-85df-4db84c10843d")) {
+            v->type = FXE_GLOW;
+            v->prm[0] = 0.08; v->prm[1] = 0.6; v->prm[2] = 0;
+            v->prm[3] = v->prm[4] = v->prm[5] = 1; v->prm[6] = 1;
         } else if (!strcmp(plug, FX_CONV_OLD)) {
             v->type = FXE_CONV;
             for (int k = 0; k < 9; k++) v->prm[k] = poff + 16 + 4 * k + 4 <= bl ? rdf(b + poff + 16 + 4 * k) : 0;
@@ -5545,7 +5725,7 @@ typedef struct {
     char fx_clip[64][512]; int fx_clip_num[64]; int nfx_clip;
     int blend_trk[64]; char blend_mode[64][16]; int nblend;
     int size_w, size_h, ar, no_audio, no_video, no_pancrop, no_track_shadow, no_speed, no_cutoff, last_in_front,
-        no_rubberband, no_generators, no_fx, quiet;
+        no_rubberband, no_generators, no_fx, extra_keyframes, quiet;
     double fps, limit, src_offset, tu;
 } VegOpt;
 
@@ -5966,6 +6146,110 @@ static int apply_music_paths(Project *P, const char *music)
 }
 
 /* Convert: returns the tved project text (caller frees), or NULL on a fatal error. */
+static void vkey_sample(const VKey *pc, int n, double t, VKey *out)
+{
+    if (n <= 0) { memset(out, 0, sizeof *out); return; }
+    if (t <= pc[0].t) { *out = pc[0]; return; }
+    if (t >= pc[n - 1].t) { *out = pc[n - 1]; return; }
+    int i = 0;
+    while (i + 1 < n && pc[i + 1].t < t) i++;
+    double d = pc[i + 1].t - pc[i].t;
+    double u = d > 1e-9 ? (t - pc[i].t) / d : 1;
+    out->t = t;
+    out->w = pc[i].w + (pc[i + 1].w - pc[i].w) * u;
+    out->h = pc[i].h + (pc[i + 1].h - pc[i].h) * u;
+    out->cx = pc[i].cx + (pc[i + 1].cx - pc[i].cx) * u;
+    out->cy = pc[i].cy + (pc[i + 1].cy - pc[i].cy) * u;
+    out->rot = pc[i].rot + (pc[i + 1].rot - pc[i].rot) * u;
+}
+
+/* Split events with animated OFX effects into short static segments. The renderer's
+ * effect graphs are static, so sampling the interpolated parameters every 0.2 s keeps
+ * keyframed blur/HSL/spherize effects moving without a per-frame filter rebuild. */
+static VEv **keyframe_split(Veg *V, VegOpt *O, VEv **vids, int *nvp, VEv ***allocp, int *nallocp)
+{
+    (void)O;
+    double kfps = V->proj_fps > 1e-6 ? V->proj_fps : 25.0;
+    g_key_fps = kfps;
+    int nv = *nvp, cap = nv * 4 + 16, nout = 0, nalloc = 0;
+    VEv **out = malloc(sizeof(VEv *) * (size_t)cap);
+    VEv **alloc = malloc(sizeof(VEv *) * (size_t)(nv * 32 + 16));
+    if (!out || !alloc) { free(out); free(alloc); return vids; }
+    for (int i = 0; i < nv; i++) {
+        VEv *e = vids[i];
+        int has = 0;
+        for (int k = 0; k < e->nfx; k++) if (e->fx[k].nkey) has = 1;
+        if (!has || e->gen >= 0 || e->length <= 0.001) {
+            if (nout >= cap) { cap *= 2; out = realloc(out, sizeof(VEv *) * (size_t)cap); }
+            out[nout++] = e;
+            continue;
+        }
+        double *br = NULL; int nb = 0, bcap = 0;
+        #define ADD_BR(x) do { double _x = (x); if (_x > 1e-6 && _x < e->length - 1e-6) {             if (nb >= bcap) { bcap = bcap ? bcap * 2 : 32; br = realloc(br, sizeof(double) * (size_t)bcap); }             br[nb++] = _x; } } while (0)
+        for (int k = 0; k < e->nfx; k++)
+            for (int q = 0; q < e->fx[k].nkey; q++)
+                for (int j = 0; j < e->fx[k].key[q].n; j++)
+                    ADD_BR(e->fx[k].key[q].t[j] / kfps);
+        #undef ADD_BR
+        for (int a = 0; a < nb; a++) for (int b = a + 1; b < nb; b++)
+            if (br[b] < br[a]) { double z = br[a]; br[a] = br[b]; br[b] = z; }
+        int uniq = 0;
+        for (int a = 0; a < nb; a++) if (!uniq || br[a] - br[uniq - 1] > 1e-5) br[uniq++] = br[a];
+        nb = uniq;
+        double cur = 0;
+        /* keyframe boundaries plus a 0.2 s ceiling between them */
+        for (int a = 0; a <= nb; a++) {
+            double nxt = a < nb ? br[a] : e->length;
+            if (nxt <= cur + 1e-6) continue;
+            int parts = (int)ceil((nxt - cur) / 0.2 - 1e-9);
+            if (parts < 1) parts = 1;
+            for (int q = 0; q < parts; q++) {
+                double s0 = cur + (nxt - cur) * q / parts;
+                double s1 = q == parts - 1 ? nxt : cur + (nxt - cur) * (q + 1) / parts;
+                if (s1 - s0 < 1e-5) continue;
+                VEv *se = malloc(sizeof(VEv));
+                if (!se) break;
+                *se = *e;
+                se->fx = malloc(sizeof(VFx) * (size_t)(e->nfx ? e->nfx : 1));
+                if (!se->fx) { free(se); break; }
+                memcpy(se->fx, e->fx, sizeof(VFx) * (size_t)e->nfx);
+                double mid = (s0 + s1) * 0.5, off = s0 * (e->rate > 0 ? e->rate : 1.0);
+                for (int k = 0; k < se->nfx; k++)
+                    for (int q = 0; q < se->fx[k].nkey; q++)
+                        vfx_apply_key(&se->fx[k], &se->fx[k].key[q], mid);
+                se->start = e->start + s0;
+                se->length = s1 - s0;
+                se->offset = e->offset + off;
+                if (e->npc > 1) {
+                    se->pc = malloc(sizeof(VKey) * 2);
+                    if (se->pc) {
+                        vkey_sample(e->pc, e->npc, s0, &se->pc[0]);
+                        vkey_sample(e->pc, e->npc, s1, &se->pc[1]);
+                        se->pc[0].t = 0;
+                        se->pc[1].t = se->length;
+                        se->npc = 2;
+                        se->split_pc = 1;
+                    } else se->npc = e->npc;
+                }
+                se->fade_in = a == 0 && s0 < 1e-6 ? e->fade_in : 0;
+                se->fade_out = s1 >= e->length - 1e-6 ? e->fade_out : 0;
+                if (se->fade_in > se->length) se->fade_in = se->length;
+                if (se->fade_out > se->length) se->fade_out = se->length;
+                if (nout >= cap) { cap *= 2; out = realloc(out, sizeof(VEv *) * (size_t)cap); }
+                if (nalloc >= nv * 32 + 16) { /* extremely dense: stop splitting */ free(se->fx); free(se); goto next_event; }
+                out[nout++] = se;
+                alloc[nalloc++] = se;
+            }
+            cur = nxt;
+        }
+next_event:
+        free(br);
+    }
+    *nvp = nout;
+    *allocp = alloc; *nallocp = nalloc;
+    return out;
+}
+
 static char *veg_to_tved(const char *vegfile, VegOpt *O)
 {
     Veg V;
@@ -6215,6 +6499,12 @@ static char *veg_to_tved(const char *vegfile, VegOpt *O)
             return NULL;
         }
 
+    VEv **orig_vids = vids;
+    VEv **split_alloc = NULL; int nsplit = 0;
+    if (O->extra_keyframes) {
+        vids = keyframe_split(&V, O, vids, &nv, &split_alloc, &nsplit);
+    }
+
     /* write the project */
     int maxtrack = 0;
     for (int i = 0; i < nv; i++) if (vids[i]->track > maxtrack) maxtrack = vids[i]->track;
@@ -6398,7 +6688,11 @@ static char *veg_to_tved(const char *vegfile, VegOpt *O)
             printf("\n");
         }
     }
-    free(vids); free(auds); free(mpaths); free(mnames); free(skipped); free(fxdone); free(fxskip);
+    for (int i = 0; i < nsplit; i++) { free(split_alloc[i]->fx); if (split_alloc[i]->split_pc) free(split_alloc[i]->pc); free(split_alloc[i]); }
+    free(split_alloc);
+    free(vids);
+    if (orig_vids != vids) free(orig_vids);
+    free(auds); free(mpaths); free(mnames); free(skipped); free(fxdone); free(fxskip);
     free(music_media); free(used_v); free(used_a);
     sfree(&lines); sfree(&alines); sfree(&listing);
     return out.s;
@@ -6480,6 +6774,7 @@ static int pull_veg_opts(int argc, char **argv, int from, VegOpt *O)
         else if (!strcmp(a, "--no-rubberband")) O->no_rubberband = 1;
         else if (!strcmp(a, "--no-generators")) O->no_generators = 1;
         else if (!strcmp(a, "--no-fx")) O->no_fx = 1;
+        else if (!strcmp(a, "--enable-extra-keyframes")) O->extra_keyframes = 1;
         else {
             if (!strcmp(a, "--no-audio")) O->no_audio = 1;   /* also a render option: keep it */
             argv[w++] = argv[i];
@@ -6635,6 +6930,7 @@ static void usage(void)
          "  --skip-audio NAME          leave out that source's sound (repeatable)\n"
          "  --size WxH --fps N --ar HZ (default: the project's own)   --limit SEC  --src-offset SEC\n"
          "  --no-speed --no-cutoff --no-pancrop --no-track-shadow --no-generators --no-fx --no-video --no-rubberband\n"
+         "  --enable-extra-keyframes  split animated OFX effects into interpolated clip segments\n"
          "  --fx-clip N=EFFECT[=VALUE]  extra effect on video clip N (tv wavev invert gray hue sat punch ...)\n"
          "  --last-in-front  --blend TRACK=MODE  --font FILE  --coord WxH  --time-unit N (default 1e7)\n"
          "\n"

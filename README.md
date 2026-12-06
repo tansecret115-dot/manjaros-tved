@@ -26,6 +26,7 @@ It also includes a VEGAS-style TUI with a live preview, timeline, clip trimming,
 - **VEGAS `.veg` import** — tracks, clips, Pan/Crop, Track Motion 2D shadows, text placement, fades, speed, reverse, pitch, generators, and effect chains.
 - **VEGAS effects** — Color Curves, Levels, HSL, Color Corrector, Chroma Keyer, Gradient Map, blurs, Threshold, Cookie Cutter, Spherize, Pinch/Punch, Mirror, Deform, Convolution, Unsharp Mask, Pixelate, Radial Pixelate, Add Noise, Min and Max, Layer Dimensionality, Defocus, AutoLooks (approximate), TV Simulator, Film Effects, News Print, Light Rays, Border, Bump Map, Lens Flare, Crop, Timecode, and more.
 - **NewBlue effects** — AE Ghost, AE Line Drawing, LE Glow Pro, ME Wiggle, V4 Fish Eye, and AE DuoChrome.
+- **Keyframed effect import** — `--enable-extra-keyframes` samples animated OFX blur, HSL, spherize, invert, and brightness/contrast effects into short interpolated segments.
 - **3D Shadow** — a floor-level shadow/extrusion card for layered roomscan-style panels.
 - **Audio effects** — vibrato, tremolo, echo, reverb, chorus, flanger, phaser, bitcrush, EQ, filters, and fades.
 - **Terminal timeline editor** — VEGAS-like layout, live preview, mouse and keyboard editing.
@@ -215,6 +216,7 @@ Useful import options:
 - `--skip-audio NAME` — leave out one source's audio
 - `--musicoverride FILE` — required (no default); use this music file instead of the project's music/audio-only sources
 - `--no-speed`, `--no-cutoff`, `--no-pancrop`, `--no-track-shadow`, `--no-generators`, `--no-fx`, `--no-video`
+- `--enable-extra-keyframes` — split imported animated OFX effects into short interpolated segments (linear/Gaussian blur, HSL, spherize, radial blur, invert, brightness/contrast, black & white)
 - `--last-in-front`, `--blend TRACK=MODE`, `--font FILE`, `--time-unit N`
 
 During import, tved reports which effects were copied. Effects it cannot reproduce are listed instead of being silently dropped. Track Motion 2D shadows are imported automatically; use `--no-track-shadow` to ignore them.
