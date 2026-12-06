@@ -220,7 +220,7 @@ typedef struct {
     int media;                       /* video / audio */
     double in, speed, pitch, vol;
     int has_rect; double x, y, w, h; /* placement on the canvas (project pixels) */
-    double opacity; int flip; char blend[24];              /* flip: 1 horizontal, 2 vertical, 3 both */
+    double opacity; int flip, reverse; char blend[24];      /* flip: 1 horizontal, 2 vertical, 3 both */
     double hue, sat, bright, contrast; int invert, gray;  /* colour (kept for check/print; effects[] uses fx[]) */
     Fx *fx; int nfx, capfx;                                /* the effect chain, in order */
     double swirl, swirl_r;                                 /* degrees at the centre, radius 0..1 */
@@ -885,6 +885,7 @@ static void parse_clip(Project *P, int ln, char **t, int n)
         int vis = kind != K_AUDIO, isav = kind == K_VIDEO || kind == K_AUDIO;
         if (!strcmp(k, "in")) { applies = isav; ok = parse_time(v, &c.in) && c.in >= 0; }
         else if (!strcmp(k, "speed")) { applies = isav; ok = parse_num(v, &c.speed) && c.speed > 0; }
+        else if (!strcmp(k, "reverse")) { applies = isav; ok = parse_num(v, &d) && (d == 0 || d == 1); c.reverse = d != 0; }
         else if (!strcmp(k, "pitch")) { applies = kind == K_AUDIO || both; ok = parse_num(v, &c.pitch) && fabs(c.pitch) <= 60; }
         else if (!strcmp(k, "vol")) { applies = kind == K_AUDIO || both; ok = parse_num(v, &c.vol) && c.vol >= 0; }
         else if (!strcmp(k, "x") || !strcmp(k, "y")) {
@@ -1350,6 +1351,7 @@ static void print_table(Project *P)
             if (c->kind == K_VIDEO || c->kind == K_AUDIO)
                 printf(" src %.3f-%.3f", c->in, c->in + c->len * c->speed);
             if (c->speed != 1) printf(" speed %g", c->speed);
+            if (c->reverse) printf(" reverse");
             if (c->pitch) printf(" pitch %+g", c->pitch);
             if (c->vol != 1) printf(" vol %g", c->vol);
             if (c->has_rect) printf(" at %g,%g %gx%g", c->x, c->y, c->w ? c->w : P->W, c->h ? c->h : P->H);
@@ -3042,6 +3044,7 @@ static void video_chain(Str *f, Project *P, const Opt *o, Clip *c, double in, do
      * a one-frame hole at cuts and made clips flash black. Exactly N frames are kept. */
     sa(f, "trim=start=%.6f:duration=%.6f,setpts=(PTS-STARTPTS)/%.6f,fps=%g:start_time=0,trim=end_frame=%ld",
        in, (ln + 2.0 / fps) * c->speed, c->speed, fps, N);
+    if (c->reverse) sa(f, ",reverse");
     if (c->has_win) {
         int SW = c->srcw, SH = c->srch, fh = c->flip & 1, fv = c->flip & 2;
         Media *m = &P->m[c->media];
@@ -3267,6 +3270,10 @@ static void build_graph(Project *P, const Opt *o, Clip **vis, int nvis, double t
         if (!frames(c, t0, t1, fps, &in, &skip, &R, &N)) continue;
         double nd = N / fps;
         ln = nd;
+        if (c->reverse) {
+            in = c->in + c->len * c->speed - (skip + ln) * c->speed;
+            if (in < 0) in = 0;
+        }
         int L = layer, bw, bh;
         int px = (int)lround(c->x * rx), py = (int)lround(c->y * ry);
         int blended = strcmp(c->blend, "normal") != 0;
@@ -3373,11 +3380,16 @@ static void build_graph(Project *P, const Opt *o, Clip **vis, int nvis, double t
         for (int i = 0; i < P->nc; i++) {
             Clip *c = &P->c[i];
             if (c->kind != K_AUDIO || !cut(c, t0, t1, &rel, &in, &ln, &skip)) continue;
+            if (c->reverse) {
+                in = c->in + c->len * c->speed - (skip + ln) * c->speed;
+                if (in < 0) in = 0;
+            }
             if (P->m[c->media].dur > 0 && in >= P->m[c->media].dur) in = fmod(in, P->m[c->media].dur);
             if (o->shared) sa(f, "[a%d_%d]", c->media, aseen[c->media]++);
             else { sa(f, "[%d:a]", add_input(P, o, ins, nins, c->media, in, ln * c->speed)); in = 0; }
             sa(f, "atrim=start=%.6f:duration=%.6f,asetpts=PTS-STARTPTS,aresample=%d,"
                   "aformat=sample_fmts=fltp:channel_layouts=stereo", in, ln * c->speed, P->ar);
+            if (c->reverse) sa(f, ",areverse");
             atempo(f, c->speed);
             if (c->pitch) {
                 double r = pow(2, c->pitch / 12);
@@ -3814,6 +3826,7 @@ typedef struct {
     double fade_in, fade_out;
     int fade_in_curve, fade_out_curve;
     double level;                        /* event opacity / audio gain (1 = 100%) */
+    int reversed;                        /* Vegas reversed subclip */
     double afx_pitch; int has_afx_pitch, afx_preserve; /* Sony Pitch Shift plug-in */
     int has_pitch, has_mid, gen;         /* gen: index into gens, or -1 */
     long media_id;
@@ -4862,6 +4875,7 @@ static int collect_cb(Veg *V, const char *g, size_t o, size_t sz, int isl, void 
         cur->media_id = rd32(b + 36); cur->has_mid = 1;
         u16_to_utf8(b + 42, bl - 42, cur->name, sizeof cur->name);
         rstrip_ws(cur->name);
+        if (ci_contains(cur->name, "(reversed)")) cur->reversed = 1;
     } else if (!strcmp(g, G_PITCH) && cur && bl == 240) {
         double r = rdd(b + 206);
         if (r > 0.01 && r < 100) { cur->pitch = round(12 * log2(r) * 100) / 100; cur->has_pitch = cur->pitch != 0; }
@@ -5754,6 +5768,12 @@ static char *veg_to_tved(const char *vegfile, VegOpt *O)
             int skip = O->no_audio;
             for (int s = 0; s < O->nskip; s++) if (!strcmp(O->skip_audio[s], e->name)) skip = 1;
             if (!skip) auds[na++] = e;
+        } else if (mi < 0 && O->all_media && e->gen < 0 && (e->kind == 0 || e->kind == 1)) {
+            /* --all-media replaces every source, so unresolved Vegas subclips (including
+             * reversed subclips) can still be imported and mapped to the stand-in file. */
+            if (e->kind == 1 && !O->no_video) vids[nv++] = e;
+            else if (e->kind == 0 && !O->no_audio) auds[na++] = e;
+            else count_add(&skipped, &nsk, e->name[0] ? e->name : "(no source)");
         } else count_add(&skipped, &nsk, e->name[0] ? e->name : "(no source)");
     }
     if (!nv && !na) { fprintf(stderr, "tved: no usable clips found in %s\n", vegfile); return NULL; }
@@ -6010,6 +6030,7 @@ static char *veg_to_tved(const char *vegfile, VegOpt *O)
         mn = media_name_for(&mpaths, &mnames, &nm, e->name);
         sa(&lines, "video %d %.6f %.6f %s in=%.6f", t, e->start, e->length, mn, O->src_offset + e->offset * rate);
         if (fabs(rate - 1) > 1e-9) sa(&lines, " speed=%.6f", rate);
+        if (e->reversed) sa(&lines, " reverse=1");
         int fh = tfh, fv = tfv;
         int haspc = e->npc && !O->no_pancrop &&
                     fmin(fmin(fabs(e->pc[0].w), fabs(e->pc[0].h)), fmin(fabs(e->pc[e->npc - 1].w), fabs(e->pc[e->npc - 1].h))) >= 1;
@@ -6051,6 +6072,7 @@ static char *veg_to_tved(const char *vegfile, VegOpt *O)
         if (e->track >= 0 && e->track < 512 && V.comp[e->track].avolume_has)
             avol *= V.comp[e->track].avolume;
         if (fabs(rate - 1) > 1e-9) sa(&alines, " speed=%.6f", rate);
+        if (e->reversed) sa(&alines, " reverse=1");
         double apitch = e->has_pitch ? e->pitch : 0;
         if (e->has_afx_pitch) apitch += e->afx_pitch;
         if (fabs(apitch) > 1e-6) sa(&alines, " pitch=%.4f", apitch);
@@ -6342,7 +6364,7 @@ static void usage(void)
          "  size WxH | fps N | rate HZ | font FILE | pitch resample|rubberband | background COLOR | length T\n"
          "  media NAME FILE\n"
          "  outputfx \"NAME[:numbers]\"                project-wide video output effect (after compositing)\n"
-         "  video|audio|av TRACK START LENGTH MEDIA  [in= speed= pitch= vol= x= y= w= h= opacity=\n"
+         "  video|audio|av TRACK START LENGTH MEDIA  [in= speed= reverse=1 pitch= vol= x= y= w= h= opacity=\n"
          "                                            win=cx,cy,w,h[,rot] win2=... wint=T  + effects]\n"
          "  color TRACK START LENGTH COLOR           [x= y= w= h= opacity= blend=MODE]\n"
          "  noise TRACK START LENGTH                 [color= x= y= w= h= opacity= blend=MODE]\n"
@@ -6350,7 +6372,8 @@ static void usage(void)
          "                                             valign=top|center|bottom x= y= opacity=]\n"
          "\n"
          "  in     where to start in the source (seconds)   speed  playback rate (2 = twice as fast)\n"
-         "  pitch  semitones (+12 = octave up)              vol    volume (1 = unchanged)\n"
+         "  reverse=1  play the clip backwards              pitch  semitones (+12 = octave up)\n"
+         "  vol    volume (1 = unchanged)\n"
          "  x y w h  where the clip's frame goes (default: the whole frame). The picture is fitted\n"
          "         inside keeping its shape; the rest is see-through, so lower tracks show\n"
          "  win    Pan/Crop like Vegas: the part of the source to show, centre x,y and width,height\n"
