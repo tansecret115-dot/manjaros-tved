@@ -198,7 +198,7 @@ enum {
     FXE_SHADOW3D,
     /* legacy tved effects, kept so older projects and the short text options still work */
     FXE_SWIRL_DEG, FXE_BULGE, FXE_WAVE_PIX, FXE_SHARPEN, FXE_UNSHARP, FXE_PIXELATE,
-    FXE_RADIALPIXELATE, FXE_ADDNOISE, FXE_MIRROR, FXE_FLIP, FXE_EDGES, FXE_CONV
+    FXE_RADIALPIXELATE, FXE_ADDNOISE, FXE_MINMAX, FXE_LAYERDIM, FXE_MIRROR, FXE_FLIP, FXE_EDGES, FXE_CONV
 };
 #define FX_MAXP 512
 typedef struct {
@@ -569,6 +569,10 @@ static int fx_parse(Project *P, int ln, Clip *c, const char *s)
         f->type = FXE_GAUSSBLUR; q[0] = nv > 0 ? q[0] : 0; q[1] = nv > 1 ? q[1] : q[0];
         f->ip[2] = 1;   /* VegPlayer stores ranges as fractions of the picture */
     }
+    else if (!strcmp(n, "defocus")) {
+        f->type = FXE_GAUSSBLUR;
+        q[0] = q[1] = nv > 0 ? fx_clamp(q[0], 0, 100) : 5;
+    }
     else if (!strcmp(n, "threshold")) {
         f->type = FXE_THRESHOLD; q[0] = nv > 0 ? q[0] : 0.5;
     }
@@ -806,6 +810,29 @@ static int fx_parse(Project *P, int ln, Clip *c, const char *s)
         f->ip[0] = q[1] != 0;
         f->ip[1] = q[2] != 0;
         f->ip[2] = q[3] != 0;
+    }
+    else if (!strcmp(n, "minmax") || !strcmp(n, "minandmax")) {
+        f->type = FXE_MINMAX;
+        double d[4] = {1, 0.08, 0.08, 0};
+        for (int k = 0; k < 4; k++) q[k] = nv > k ? q[k] : d[k];
+        f->ip[0] = q[0] != 0;
+        q[0] = fx_clamp(q[1], 0.01, 1);
+        q[1] = fx_clamp(q[2], 0.01, 1);
+        f->ip[1] = q[3] != 0;
+    }
+    else if (!strcmp(n, "layerdim") || !strcmp(n, "layerdimensionality")) {
+        f->type = FXE_LAYERDIM;
+        double d[10] = {1, 0.04, 0.5, 0.8, 0, 0.15, 1, 1, 1, 0};
+        for (int k = 0; k < 10; k++) q[k] = nv > k ? q[k] : d[k];
+        f->ip[0] = (int)fx_clamp(q[0], 0, 2);
+        f->ip[1] = q[4] != 0;
+        f->ip[2] = (int)fx_clamp(q[9], 0, 3);
+        q[0] = fx_clamp(q[1], 0, 1);
+        q[1] = fx_clamp(q[2], 0, 2);
+        q[2] = fx_clamp(q[3], 0, 1);
+        q[6] = fx_clamp(q[6], 0, 1);
+        q[7] = fx_clamp(q[7], 0, 1);
+        q[8] = fx_clamp(q[8], 0, 1);
     }
     else if (!strcmp(n, "vpixelate")) {
         f->type = FXE_PIXELATE; f->ip[0] = 1;
@@ -1462,6 +1489,34 @@ static void draw_timeline(Project *P, int width)
     printf("\nV video  a audio  C color  N noise  T text  | clip start  ! overlap on one track"
            "\nhigher video tracks are drawn on top\n");
     free(row);
+}
+
+/* Min/Max structuring element: a solid or circular PGM the size of the VEGAS group. */
+static int fx_minmax_struct(const char *dir, int w, int h, const Fx *e, char *path, size_t n)
+{
+    int hw = (int)lround(fx_clamp(e->p[0], 0.01, 1) * w);
+    int hh = (int)lround(fx_clamp(e->p[1], 0.01, 1) * h);
+    if (hw < 3) hw = 3;
+    if (hh < 3) hh = 3;
+    if (!(hw & 1)) hw++;
+    if (!(hh & 1)) hh++;
+    snprintf(path, n, "%s/minmax_%dx%d_%d.pgm", dir, hw, hh, e->ip[1] ? 1 : 0);
+    if (access(path, R_OK) == 0) return 1;
+    FILE *fp = fopen(path, "wb");
+    if (!fp) return 0;
+    fprintf(fp, "P5\n%d %d\n255\n", hw, hh);
+    double rx = hw * 0.5, ry = hh * 0.5;
+    for (int y = 0; y < hh; y++)
+        for (int x = 0; x < hw; x++) {
+            int v = 255;
+            if (e->ip[1]) {
+                double dx = (x + 0.5 - rx) / rx, dy = (y + 0.5 - ry) / ry;
+                v = dx * dx + dy * dy <= 1.0 ? 255 : 0;
+            }
+            fputc(v, fp);
+        }
+    fclose(fp);
+    return 1;
 }
 
 /* -------------------------------------------------------------- rendering */
@@ -2642,6 +2697,51 @@ static void effects(Str *f, Project *P, Clip *c, int w, int h, const char *workd
                l5, l4, l5, lvl, l6, l6, 64 * lvl, 64 * lvl, 64 * lvl, l7, l7, l3);
             break;
         }
+        case FXE_LAYERDIM: {
+            int st = e->ip[0];
+            if (st <= 0) break;   /* glow-only / emboss-only is not rendered yet */
+            double hgt = fx_clamp(e->p[0], 0, 1) * fmin(w, h);
+            if (hgt < 1) hgt = 1;
+            double op = fx_clamp(e->p[2], 0, 1);
+            if (op <= 0.001) break;
+            int dir = e->ip[2];
+            int dx = (int)lround((dir == 1 || dir == 3 ? 1 : dir == 0 || dir == 2 ? -1 : 0) * hgt * 0.7);
+            int dy = (int)lround((dir >= 2 ? -1 : 1) * hgt * 0.7);
+            double blur = fx_clamp(e->p[1], 0, 2) * hgt * 0.5;
+            if (blur < 0.5) blur = 0.5;
+            int PADW = w + abs(dx), PADH = h + abs(dy);
+            fx_label(l1, sizeof l1, lbl, idx, "d0");
+            fx_label(l2, sizeof l2, lbl, idx, "d1");
+            fx_label(l3, sizeof l3, lbl, idx, "d2");
+            fx_label(l4, sizeof l4, lbl, idx, "d3");
+            fx_label(l5, sizeof l5, lbl, idx, "d4");
+            fx_label(l6, sizeof l6, lbl, idx, "d5");
+            sa(f, ",format=rgba,split[%s][%s];[%s]alphaextract,gblur=sigma=%.4f[%s];"
+                  "color=c=black:s=%dx%d:r=%g,format=rgba[%s];[%s][%s]alphamerge,"
+                  "colorchannelmixer=aa=%.5f[%s];[%s]pad=%d:%d:%d:%d:color=black@0[%s];"
+                  "[%s][%s]overlay=x=%d:y=%d:format=auto,crop=%d:%d:0:0",
+               l1, l2, l2, blur, l3, w, h, P->fps, l4, l4, l3, op, l5,
+               l5, PADW, PADH, dx > 0 ? dx : 0, dy > 0 ? dy : 0, l6,
+               l6, l1, dx < 0 ? -dx : 0, dy < 0 ? -dy : 0, w, h);
+            break;
+        }
+        case FXE_MINMAX: {
+            char sp[2400];
+            if (!fx_minmax_struct(workdir, w, h, e, sp, sizeof sp)) break;
+            fx_label(l1, sizeof l1, lbl, idx, "m0");
+            fx_label(l2, sizeof l2, lbl, idx, "m1");
+            fx_label(l3, sizeof l3, lbl, idx, "m2");
+            fx_label(l4, sizeof l4, lbl, idx, "m3");
+            fx_label(l5, sizeof l5, lbl, idx, "m4");
+            fx_label(l6, sizeof l6, lbl, idx, "m5");
+            sa(f, ",format=rgba,split[%s][%s];[%s]alphaextract[%s];[%s]format=gbrp[%s];",
+               l1, l2, l2, l3, l1, l4);
+            sa(f, "movie="); fesc(f, sp);
+            sa(f, ",loop=loop=-1:size=1,setpts=N/%g/TB,format=gray[%s];", P->fps, l5);
+            sa(f, "[%s][%s]morpho=mode=%s:planes=7,format=gbrp[%s];[%s][%s]alphamerge",
+               l4, l5, e->ip[0] ? "dilate" : "erode", l6, l6, l3);
+            break;
+        }
         case FXE_BORDER: {
             double size = fx_clamp(e->p[0], 0, 1);
             if (size <= 1e-5) break;
@@ -3734,6 +3834,13 @@ static const uint8_t NOISE_NAME[6] = {0xce,0x30,0xa4,0x30,0xba,0x30};          /
 static const uint8_t MEDIA_ID_MARK[12] = {0xff,0xff,0xff,0xff,0,0,0,0,1,0,0,0};
 static const uint8_t PRESET_MARK[12] = {0x0b,0,0,0,0x06,0x01,0,0,1,0,0,0};
 static const char *FX_BW = "e87674d5-e8f2-11d1-9aa9-00a0c99b12c5";               /* Black and White */
+static const char *FX_CONV_OLD = "5911b14a-d65c-4820-aa01-630064f1a66d";        /* Convolution Kernel (old) */
+static const char *FX_CC_OLD = "d74190dc-109b-11d3-bc43-00c04f6b803e";          /* Color Curves (old) */
+static const char *FX_SPHERE_OLD = "944dfde0-62cb-467d-bf49-05d4bc95be3b";       /* Spherize (old) */
+static const char *FX_SHARP_OLD = "ecfe0463-09e4-11d2-9aab-00a0c99b12c5";        /* Sharpen (old) */
+static const char *FX_UNSHARP_OLD = "167aebed-32eb-4be1-bb4a-50595939ca8d";      /* Unsharp Mask (old) */
+static const char *FX_FLARE_OLD = "9cd51ee3-dad7-11d1-9aa8-00a0c99b12c5";        /* Lens Flare (old) */
+static const char *FX_STARBURST_OLD = "a6debbbb-05bd-49b3-a628-6211ffda08f7";    /* Starburst (old) */
 static const char *FX_INVERT = "c3062be7-e69d-11d1-9aa9-00a0c99b12c5";            /* Invert */
 static const char *FX_HSL_DXT = "b432972d-e08d-11d2-bf8a-006097c9ebf7";         /* HSL Adjust (DXT) */
 static const char *FX_GBLUR = "1485b954-eb62-11d1-9aa9-00a0c99b12c5";           /* Gaussian Blur */
@@ -4087,6 +4194,70 @@ static void ofx_effect(VFx *v, const char *id, const char *preset, const OfxPara
             fabs(v->prm[4] - 1) < 1e-9) v->type = VFX_NOOP;
         return;
     }
+    if (ci_contains(id, ":defocusvelvetmatter") || ci_contains(id, ":defocus")) {
+        v->type = FXE_GAUSSBLUR;
+        double radius = ofx_get(ps, np, "Radius", 5);
+        v->amount = v->prm[1] = fx_clamp(radius * 2.0, 0, 100);
+        return;
+    }
+    if (ci_contains(id, ":autolooks")) {
+        /* The exact AutoLooks LUT lives in VEGAS's .cube files. Keep a neutral
+         * cinematic grade so imported projects retain the look instead of dropping it. */
+        v->type = FXE_COLORCORR;
+        int look = (int)ofx_get(ps, np, "autolooksLook", 0);
+        double gain = ofx_get(ps, np, "Gain", 1);
+        double m[12] = {1.04, 0.04, -0.02, -0.004,
+                        0.01, 1.01, 0.02, -0.004,
+                        -0.02, 0.02, 1.05, 0.004};
+        if (look == 8) { m[0] = 1.02; m[2] = 0.03; m[6] = 0.0; m[7] = 1.03; m[11] = 0.012; }
+        for (int i = 0; i < 12; i++) v->mtx[i] = (float)(m[i] * gain);
+        return;
+    }
+    if (ci_contains(id, ":layerdimensionality")) {
+        v->type = FXE_LAYERDIM;
+        v->ip[0] = (int)ofx_get(ps, np, "ShadowType", 1);
+        v->ip[1] = ofx_get(ps, np, "Glow", 0) != 0;
+        v->ip[2] = ci_contains(preset, "top left") ? 2 : ci_contains(preset, "top right") ? 3 :
+                   ci_contains(preset, "bottom right") ? 1 : 0;
+        v->prm[0] = ofx_get(ps, np, "ShadowHeight", 0.04);
+        v->prm[1] = ofx_get(ps, np, "ShadowBlur", 0.5);
+        v->prm[2] = ofx_get(ps, np, "ShadowAmount", 0.8);
+        const OfxParam *c = ofx_find(ps, np, "GlowColor");
+        for (int k = 0; k < 3; k++) v->prm[3 + k] = c && k < c->nv ? c->v[k] : 1;
+        v->prm[6] = ofx_get(ps, np, "GlowAmount", 0);
+        int emboss = ofx_get(ps, np, "Emboss", 0) != 0;
+        if (v->ip[0] == 0 && !v->ip[1] && !emboss) v->type = VFX_NOOP;
+        return;
+    }
+    if (ci_contains(id, ":minandmax")) {
+        v->type = FXE_MINMAX;
+        v->ip[0] = (int)ofx_get(ps, np, "Operation", 1);
+        v->prm[0] = ofx_get(ps, np, "HorizontalRange", 0.08);
+        v->prm[1] = ofx_get(ps, np, "VerticalRange", 0.08);
+        v->ip[1] = ofx_get(ps, np, "CircularAreaProcessing", 0) != 0;
+        return;
+    }
+    if (ci_contains(id, ":sharpen")) {
+        v->type = FXE_SHARPEN;
+        v->prm[0] = ofx_get(ps, np, "Amount", 1);
+        return;
+    }
+    if (ci_contains(id, ":newsprint")) {
+        v->type = FXE_NEWSPRINT;
+        v->ip[0] = (int)ofx_get(ps, np, "Type", 1);
+        v->prm[0] = ofx_get(ps, np, "DotSize", 0.12);
+        return;
+    }
+    if (ci_contains(id, ":glow")) {
+        v->type = FXE_GLOW;
+        v->prm[0] = ofx_get(ps, np, "GlowPercent", 0.1);
+        v->prm[1] = fx_clamp(ofx_get(ps, np, "Intensity", 1) / 4.0, 0, 1);
+        v->prm[2] = ofx_get(ps, np, "Suppression", 0);
+        const OfxParam *c = ofx_find(ps, np, "Color");
+        for (int k = 0; k < 3; k++) v->prm[3 + k] = c && k < c->nv ? c->v[k] : 1;
+        v->prm[6] = 1; v->prm[7] = 0; v->prm[8] = 0; v->prm[9] = 0;
+        return;
+    }
     if (ci_contains(id, ":addnoise")) {
         v->type = FXE_ADDNOISE;
         v->prm[0] = ofx_get(ps, np, "NoiseLevel", 0.5);
@@ -4351,6 +4522,45 @@ static unsigned nb_u32(const uint8_t *b, size_t bl, size_t off, int i, unsigned 
     return rd32(b + o);
 }
 
+static void legacy_curve(VFx *v, int ch, const double *xs, const double *ys, int n)
+{
+    v->ncurve[ch] = n;
+    v->curve_hok[ch] = 0;
+    for (int i = 0; i < n; i++) {
+        v->curve_x[ch][i] = (float)xs[i];
+        v->curve_y[ch][i] = (float)ys[i];
+    }
+}
+
+static void legacy_colorcurves(VFx *v, const char *preset)
+{
+    static const double s_x[5] = {0, 0.25, 0.5, 0.75, 1};
+    static const double s_y[5] = {0, 0.15, 0.5, 0.85, 1};
+    static const double inv_x[2] = {0, 1}, inv_y[2] = {1, 0};
+    static const double night_y[4] = {0, 0.15, 0.55, 0.85};
+    static const double blue_y[3] = {0.2, 0.5, 1};
+    static const double warm_y[3] = {0, 0.5, 0.9};
+    v->type = FXE_CURVES;
+    v->ncurve[0] = v->ncurve[1] = v->ncurve[2] = v->ncurve[3] = 0;
+    if (ci_contains(preset, "infrared")) {
+        legacy_curve(v, 0, inv_x, inv_y, 2);
+        legacy_curve(v, 1, s_x, s_y, 5);
+        legacy_curve(v, 2, s_x, s_y, 5);
+    } else if (ci_contains(preset, "night")) {
+        legacy_curve(v, 3, s_x, night_y, 4);
+        legacy_curve(v, 2, s_x, blue_y, 3);
+    } else if (ci_contains(preset, "negative shadows")) {
+        static const double x[5] = {0, 0.25, 0.5, 0.75, 1};
+        static const double y[5] = {0.3, 0.2, 0.5, 0.8, 1};
+        legacy_curve(v, 3, x, y, 5);
+    } else if (ci_contains(preset, "blues and yellows")) {
+        legacy_curve(v, 0, s_x, warm_y, 3);
+        legacy_curve(v, 2, s_x, blue_y, 3);
+    } else {
+        legacy_curve(v, 3, s_x, s_y, 5);
+    }
+}
+
 static void parse_vfx_one(const uint8_t *b, size_t bl, VFx *v)
 {
     vfx_defaults(v);
@@ -4383,7 +4593,31 @@ static void parse_vfx_one(const uint8_t *b, size_t bl, VFx *v)
             }
         }
         snprintf(v->preset, sizeof v->preset, "%s", preset);
-        if (!strcmp(plug, FX_DUNAJ)) {
+        if (!strcmp(plug, FX_CC_OLD)) {
+            legacy_colorcurves(v, preset);
+        } else if (!strcmp(plug, FX_SPHERE_OLD)) {
+            v->type = FXE_SPHERIZE;
+            v->prm[0] = ci_contains(preset, "out") ? -1 : 1;
+            v->prm[1] = v->prm[2] = 0.5;
+            v->prm[3] = v->prm[4] = 1;
+        } else if (!strcmp(plug, FX_SHARP_OLD)) {
+            v->type = FXE_SHARPEN;
+            v->prm[0] = 1.5;
+        } else if (!strcmp(plug, FX_UNSHARP_OLD)) {
+            v->type = FXE_UNSHARP;
+            v->prm[0] = 0.1;
+            v->prm[1] = 0.025;
+            v->prm[2] = 4.0;
+        } else if (!strcmp(plug, FX_FLARE_OLD) || !strcmp(plug, FX_STARBURST_OLD)) {
+            v->type = FXE_LENSFLARE;
+            double *q = v->prm;
+            q[0] = q[1] = q[2] = 1; q[3] = 0.5; q[4] = -0.5;
+            q[5] = 0; q[6] = 0; q[7] = 0.5; q[8] = 1; q[9] = 1; q[10] = 0;
+        } else if (!strcmp(plug, FX_CONV_OLD)) {
+            v->type = FXE_CONV;
+            for (int k = 0; k < 9; k++) v->prm[k] = poff + 16 + 4 * k + 4 <= bl ? rdf(b + poff + 16 + 4 * k) : 0;
+            v->prm[9] = 1;
+        } else if (!strcmp(plug, FX_DUNAJ)) {
             /* Dunaj Flip: mode 1 = vertical, 2 = horizontal, 3 = 180 degree rotate. */
             uint32_t mode = 0;
             size_t mo = poff;
@@ -5513,6 +5747,8 @@ static const char *vfx_type_name(int t)
     case FXE_FLIP: return "Flip";
     case FXE_RADIALPIXELATE: return "Radial Pixelate";
     case FXE_ADDNOISE: return "Add Noise";
+    case FXE_MINMAX: return "Min and Max";
+    case FXE_LAYERDIM: return "Layer Dimensionality";
     case FXE_CONV: return "Convolution Kernel";
     case FXE_UNSHARP: return "Unsharp Mask";
     default: return "effect";
@@ -5602,6 +5838,14 @@ static void emit_vfx(Str *b, const VFx *v)
         break;
     case FXE_ADDNOISE:
         sa(b, " fx=\"addnoise:%.9g,%d,%d,%d\"", v->prm[0], v->ip[0], v->ip[1], v->ip[2]);
+        break;
+    case FXE_MINMAX:
+        sa(b, " fx=\"minmax:%d,%.9g,%.9g,%d\"", v->ip[0], v->prm[0], v->prm[1], v->ip[1]);
+        break;
+    case FXE_LAYERDIM:
+        sa(b, " fx=\"layerdim:%d,%.9g,%.9g,%.9g,%d,%.9g,%.9g,%.9g,%.9g,%d\"",
+           v->ip[0], v->prm[0], v->prm[1], v->prm[2], v->ip[1], v->prm[6],
+           v->prm[3], v->prm[4], v->prm[5], v->ip[2]);
         break;
     case FXE_CURVES:
         sa(b, " fx=\"curves:");
@@ -6475,6 +6719,9 @@ static void usage(void)
          "    vpixelate=BX,BY  Vegas pixel blocks     film=0..7  Film Effects / NewBlue film looks\n"
          "    radialpixelate=LEVEL,CX,CY,TYPE  radial (0) / concentric (1) pixelate\n"
          "    addnoise=LEVEL,MONO,GAUSSIAN,ANIMATE  VEGAS Add Noise (LEVEL 0..1)\n"
+         "    minmax=MAX,H_RANGE,V_RANGE,CIRCULAR  VEGAS Min and Max\n"
+         "    layerdim=SHADOW_TYPE,HEIGHT,BLUR,OPACITY,GLOW,GLOW_AMOUNT,R,G,B,DIRECTION\n"
+         "    defocus=RADIUS  Defocus/bloom approximation\n"
          "\n"
          "audio effects (audio and av clips):\n"
          "  vibrato=HZ[,DEPTH]   pitch wobble (e.g. 6,0.5)       tremolo=HZ[,DEPTH]  volume wobble\n"
