@@ -914,6 +914,53 @@ audio 1 0 8 demo vol=0.8`
     return out;
   }
 
+  function applyRadialPixelate(canvas, fx) {
+    const p = fx.params;
+    const level = clamp(p[0] ?? 0.5, 0, 1);
+    if (level <= 0.0001) return canvas;
+    // tved stores level,cx,cy,type; keep type at index 3.
+    const type = Math.round(p[3] ?? 0);
+    const w = canvas.width, h = canvas.height;
+    const cx = clamp(p[1] ?? 0.5, 0, 1) * w, cy = clamp(p[2] ?? 0.5, 0, 1) * h;
+    const keep = 1 - level;
+    let nr = Math.max(4, Math.round((type ? 30 : 80) * keep));
+    let nt = Math.max(type ? 16 : 8, Math.round((type ? 320 : 100) * keep));
+    const maxr = Math.max(1, Math.hypot(Math.max(cx, w - cx), Math.max(cy, h - cy)));
+    const cells = nr * nt;
+    const sumR = new Float64Array(cells), sumG = new Float64Array(cells), sumB = new Float64Array(cells);
+    const sumA = new Float64Array(cells), count = new Uint32Array(cells);
+    const src = getPixels(canvas).data;
+    const binOf = (x, y) => {
+      const dx = x + 0.5 - cx, dy = y + 0.5 - cy;
+      const th = Math.atan2(dy, dx);
+      let rb = Math.floor((Math.hypot(dx, dy) / maxr) * nr);
+      let tb = Math.floor(((th + Math.PI) / (Math.PI * 2)) * nt);
+      if (rb < 0) rb = 0; else if (rb >= nr) rb = nr - 1;
+      if (tb < 0) tb = 0; else if (tb >= nt) tb = nt - 1;
+      return rb * nt + tb;
+    };
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const b = binOf(x, y), i = (y * w + x) * 4;
+        sumR[b] += src[i]; sumG[b] += src[i + 1]; sumB[b] += src[i + 2]; sumA[b] += src[i + 3];
+        count[b]++;
+      }
+    }
+    const avgR = new Float64Array(cells), avgG = new Float64Array(cells), avgB = new Float64Array(cells), avgA = new Float64Array(cells);
+    for (let i = 0; i < cells; i++) {
+      const n = count[i] || 1;
+      avgR[i] = sumR[i] / n; avgG[i] = sumG[i] / n; avgB[i] = sumB[i] / n; avgA[i] = sumA[i] / n;
+    }
+    return pixelMap(canvas, (data) => {
+      for (let y = 0; y < h; y++) {
+        for (let x = 0; x < w; x++) {
+          const b = binOf(x, y), i = (y * w + x) * 4;
+          data[i] = avgR[b]; data[i + 1] = avgG[b]; data[i + 2] = avgB[b]; data[i + 3] = avgA[b];
+        }
+      }
+    });
+  }
+
   function applyMirror(canvas, fx) {
     const mode = Math.round(fx.params[0] ?? 1);
     const w = canvas.width, h = canvas.height;
@@ -986,6 +1033,37 @@ audio 1 0 8 demo vol=0.8`
     ctx.fillStyle = grad;
     ctx.fillRect(0, 0, canvas.width, canvas.height);
     return out;
+  }
+
+  function applyBorder(canvas, fx) {
+    const p = fx.params;
+    const type = Math.round(p[0] ?? 2);
+    const size = clamp(p[1] ?? 0.1, 0, 1);
+    if (size <= 1e-5) return canvas;
+    const w = canvas.width, h = canvas.height;
+    const t = size * Math.min(w, h) * 0.5;
+    const feather = type === 1 ? Math.max(1, t * 0.5) : 1e-3;
+    const angle = (p[2] ?? 325) * Math.PI / 180;
+    const cr = clamp(p[3] ?? 1, 0, 1), cg = clamp(p[4] ?? 1, 0, 1);
+    const cb = clamp(p[5] ?? 1, 0, 1), ca = clamp(p[6] ?? 1, 0, 1);
+    const bevel = type === 0;
+    return pixelMap(canvas, (data) => {
+      for (let y = 0; y < h; y++) {
+        for (let x = 0; x < w; x++) {
+          const d = Math.min(x, y, w - 1 - x, h - 1 - y);
+          const mask = clamp((t - d) / feather, 0, 1);
+          if (mask <= 0) continue;
+          const shade = bevel
+            ? clamp(0.55 + 0.45 * (0.5 + 0.5 * (Math.cos(angle) * (2 * x / w - 1) + Math.sin(angle) * (2 * y / h - 1))), 0, 1)
+            : 1;
+          const i = (y * w + x) * 4;
+          data[i] = clamp(data[i] * (1 - mask) + cr * 255 * mask * shade, 0, 255);
+          data[i + 1] = clamp(data[i + 1] * (1 - mask) + cg * 255 * mask * shade, 0, 255);
+          data[i + 2] = clamp(data[i + 2] * (1 - mask) + cb * 255 * mask * shade, 0, 255);
+          data[i + 3] = clamp(data[i + 3] * (1 - mask) + ca * 255 * mask, 0, 255);
+        }
+      }
+    });
   }
 
   function applyFilm(canvas, fx, time) {
@@ -1512,11 +1590,13 @@ audio 1 0 8 demo vol=0.8`
       case "fisheye": return warpFisheye(canvas, fx);
       case "linedraw": case "linedrawing": return applyLineDraw(canvas, fx);
       case "pixelate": return applyPixelate(canvas, fx);
+      case "radialpixelate": case "radial_pixelate": case "vradialpixelate": return applyRadialPixelate(canvas, fx);
       case "mirror": return applyMirror(canvas, fx);
       case "aeghost": return applyBlurComposite(canvas, (fx.params[1] ?? 0.03) * canvas.width * 0.55, fx.params[0] ?? 0.6);
       case "glowpro": case "glow": return applyBlurComposite(canvas, (fx.params[0] ?? 0.1) * canvas.width * 0.75, fx.params[1] ?? 0.7);
       case "wiggle": return applyWiggle(canvas, fx, time);
       case "vignette": return applyVignette(canvas, fx);
+      case "border": case "vegasborder": return applyBorder(canvas, fx);
       case "film": return applyFilm(canvas, fx, time);
       case "tv": return applyTV(canvas, fx, time);
       case "3dshadow": case "shadow3d": case "roomshadow": return applyShadow3d(canvas, fx);

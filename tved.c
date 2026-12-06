@@ -198,7 +198,7 @@ enum {
     FXE_SHADOW3D,
     /* legacy tved effects, kept so older projects and the short text options still work */
     FXE_SWIRL_DEG, FXE_BULGE, FXE_WAVE_PIX, FXE_SHARPEN, FXE_UNSHARP, FXE_PIXELATE,
-    FXE_MIRROR, FXE_FLIP, FXE_EDGES, FXE_CONV
+    FXE_RADIALPIXELATE, FXE_MIRROR, FXE_FLIP, FXE_EDGES, FXE_CONV
 };
 #define FX_MAXP 512
 typedef struct {
@@ -791,6 +791,12 @@ static int fx_parse(Project *P, int ln, Clip *c, const char *s)
         f->type = FXE_PIXELATE; q[0] = nv ? q[0] : 8;
         if (q[0] < 2) q[0] = 2;
         if (q[0] > 200) q[0] = 200;
+    }
+    else if (!strcmp(n, "vradialpixelate") || !strcmp(n, "radialpixelate") || !strcmp(n, "radial_pixelate")) {
+        f->type = FXE_RADIALPIXELATE;
+        double d[4] = {0.5, 0.5, 0.5, 0};
+        for (int k = 0; k < 4; k++) q[k] = nv > k ? q[k] : d[k];
+        f->ip[0] = (int)fx_clamp(q[3], 0, 1);
     }
     else if (!strcmp(n, "vpixelate")) {
         f->type = FXE_PIXELATE; f->ip[0] = 1;
@@ -2045,6 +2051,29 @@ static int fx_warp_maps(const char *dir, int w, int h, const Fx *f, char *xp, ch
                 if (f->type == FXE_PINCH) hh *= hh;
                 su = cx + dx * (1 - 0.8 * f->p[0] * hh);
                 sv = cy + dy * (1 - 0.8 * f->p[0] * hh);
+            } else if (f->type == FXE_RADIALPIXELATE) {
+                double lvl = fx_clamp(f->p[0], 0, 1);
+                int circular = f->ip[0] != 0;
+                double keep = 1.0 - lvl;
+                int nr = (int)lround((circular ? 30.0 : 80.0) * keep);
+                int nt = (int)lround((circular ? 320.0 : 100.0) * keep);
+                if (nr < 4) nr = 4;
+                if (nt < (circular ? 16 : 8)) nt = circular ? 16 : 8;
+                double cxp = f->p[1] * w, cyp = f->p[2] * h;
+                double px = x + 0.5 - cxp, py = y + 0.5 - cyp;
+                double rr = hypot(px, py);
+                double maxr = hypot(fmax(cxp, w - cxp), fmax(cyp, h - cyp));
+                if (maxr < 1) maxr = 1;
+                double rn = fx_clamp(rr / maxr, 0, 0.999999);
+                double th = atan2(py, px);
+                int rb = (int)(rn * nr); if (rb >= nr) rb = nr - 1;
+                int tb = (int)((th + M_PI) / (2 * M_PI) * nt);
+                if (tb < 0) tb = 0;
+                if (tb >= nt) tb = nt - 1;
+                double rq = (rb + 0.5) / nr * maxr;
+                double tq = -M_PI + (tb + 0.5) / nt * 2 * M_PI;
+                su = (cxp + rq * cos(tq)) / w;
+                sv = (cyp + rq * sin(tq)) / h;
             } else if (f->type == FXE_DEFORM) {
                 /* VegPlayer's Deform shader: a Coons patch, each source found by six Newton steps */
                 double A = f->p[0], fl = f->p[1] != 0 ? 1 : 0;
@@ -2385,7 +2414,8 @@ static void effects(Str *f, Project *P, Clip *c, int w, int h, const char *workd
         case FXE_WAVE:
         case FXE_DEFORM:
         case FXE_SPHERIZE:
-        case FXE_PINCH: {
+        case FXE_PINCH:
+        case FXE_RADIALPIXELATE: {
             char xp[2400], yp[2400], ap[2400];
             if (!fx_warp_maps(workdir, w, h, e, xp, yp, ap, sizeof xp)) break;
             sa(f, "[%s];movie=", l1); fesc(f, xp);
@@ -4001,6 +4031,29 @@ static void ofx_effect(VFx *v, const char *id, const char *preset, const OfxPara
             fabs(v->prm[4] - 1) < 1e-9) v->type = VFX_NOOP;
         return;
     }
+    if (ci_contains(id, ":radialpixelate")) {
+        v->type = FXE_RADIALPIXELATE;
+        v->prm[0] = ofx_get(ps, np, "Level", ofx_get(ps, np, "Strength", 0.5));
+        const OfxParam *c = ofx_find(ps, np, "Center");
+        v->prm[1] = c && c->nv >= 2 ? c->v[0] : 0.5;
+        v->prm[2] = c && c->nv >= 2 ? 1.0 - c->v[1] : 0.5;
+        v->ip[0] = (int)ofx_get(ps, np, "Type", 0);
+        if (v->prm[0] <= 0.0001) v->type = VFX_NOOP;
+        return;
+    }
+    if (ci_contains(id, ":border")) {
+        /* VEGAS Border: Type 0/1/2 = soft/bevel/solid. tved's border renderer
+         * stores 1=soft, 0=bevel, 2=solid; Size is a fraction of the short side. */
+        int type = (int)ofx_get(ps, np, "Type", 2);
+        v->type = FXE_BORDER;
+        v->ip[0] = type == 1 ? 0 : type == 2 ? 2 : 1;
+        v->prm[0] = ofx_get(ps, np, "Size", 0.1);
+        v->prm[1] = ofx_get(ps, np, "Angle", 325);
+        const OfxParam *c = ofx_find(ps, np, "color");
+        if (!c) c = ofx_find(ps, np, "color_rgb");
+        for (int k = 0; k < 4; k++) v->prm[2 + k] = c && k < c->nv ? c->v[k] : 1;
+        return;
+    }
     if (ci_contains(id, ":bumpmap")) {
         v->type = FXE_BUMPMAP;
         v->ip[0] = (int)ofx_get(ps, np, "Type", 0);
@@ -5391,6 +5444,7 @@ static const char *vfx_type_name(int t)
     case FXE_SHADOW3D: return "3D Shadow";
     case FXE_MIRROR: return "Mirror";
     case FXE_FLIP: return "Flip";
+    case FXE_RADIALPIXELATE: return "Radial Pixelate";
     case FXE_CONV: return "Convolution Kernel";
     case FXE_UNSHARP: return "Unsharp Mask";
     default: return "effect";
@@ -5474,6 +5528,9 @@ static void emit_vfx(Str *b, const VFx *v)
     case FXE_PIXELATE:
         if (v->ip[0]) sa(b, " fx=\"vpixelate:%.9g,%.9g\"", v->prm[0], v->prm[1]);
         else sa(b, " fx=\"pixelate:%d\"", (int)v->prm[0]);
+        break;
+    case FXE_RADIALPIXELATE:
+        sa(b, " fx=\"radialpixelate:%.9g,%.9g,%.9g,%d\"", v->prm[0], v->prm[1], v->prm[2], v->ip[0]);
         break;
     case FXE_CURVES:
         sa(b, " fx=\"curves:");
@@ -6336,6 +6393,7 @@ static void usage(void)
          "    spherize=AMOUNT,CX,CY,SX,SY vpinch=AMOUNT,CX,CY,SX,SY\n"
          "    timecode=FORMAT,HALIGN,VALIGN,WIDTH,HEIGHT   event timecode overlay\n"
          "    vpixelate=BX,BY  Vegas pixel blocks     film=0..7  Film Effects / NewBlue film looks\n"
+         "    radialpixelate=LEVEL,CX,CY,TYPE  radial (0) / concentric (1) pixelate\n"
          "\n"
          "audio effects (audio and av clips):\n"
          "  vibrato=HZ[,DEPTH]   pitch wobble (e.g. 6,0.5)       tremolo=HZ[,DEPTH]  volume wobble\n"

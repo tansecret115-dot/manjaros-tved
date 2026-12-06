@@ -24,7 +24,7 @@ It also includes a VEGAS-style TUI with a live preview, timeline, clip trimming,
 
 - **Plain-text projects** — readable, scriptable, and easy to edit by hand.
 - **VEGAS `.veg` import** — tracks, clips, Pan/Crop, Track Motion 2D shadows, text placement, fades, speed, pitch, generators, and effect chains.
-- **VEGAS effects** — Color Curves, Levels, HSL, Color Corrector, Chroma Keyer, Gradient Map, blurs, Threshold, Cookie Cutter, Spherize, Pinch/Punch, Mirror, Deform, Convolution, Unsharp Mask, Pixelate, TV Simulator, Film Effects, News Print, Light Rays, Border, Bump Map, Lens Flare, Crop, Timecode, and more.
+- **VEGAS effects** — Color Curves, Levels, HSL, Color Corrector, Chroma Keyer, Gradient Map, blurs, Threshold, Cookie Cutter, Spherize, Pinch/Punch, Mirror, Deform, Convolution, Unsharp Mask, Pixelate, Radial Pixelate, TV Simulator, Film Effects, News Print, Light Rays, Border, Bump Map, Lens Flare, Crop, Timecode, and more.
 - **NewBlue effects** — AE Ghost, AE Line Drawing, LE Glow Pro, ME Wiggle, V4 Fish Eye, and AE DuoChrome.
 - **3D Shadow** — a floor-level shadow/extrusion card for layered roomscan-style panels.
 - **Audio effects** — vibrato, tremolo, echo, reverb, chorus, flanger, phaser, bitcrush, EQ, filters, and fades.
