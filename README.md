@@ -26,7 +26,7 @@ It also includes a VEGAS-style TUI with a live preview, timeline, clip trimming,
 - **VEGAS `.veg` import** — tracks, clips, Pan/Crop, Track Motion 2D shadows, text placement, fades, speed, reverse, pitch, solid/text/noise/color-gradient generators, light flares, and effect chains.
 - **VEGAS effects** — Color Curves, Levels, HSL, Color Corrector, Chroma Keyer, Gradient Map, blurs, Threshold, Cookie Cutter, Spherize, Pinch/Punch, Mirror, Deform, Convolution, Unsharp Mask, Pixelate, Radial Pixelate, Add Noise, Line Sync, Min and Max, Layer Dimensionality, Defocus, AutoLooks (approximate), TV Simulator, Film Effects, News Print, Light Rays, Border, Bump Map, Lens Flare, Crop, Timecode, and more.
 - **NewBlue effects** — AE Ghost, AE Line Drawing, LE Glow Pro, ME Wiggle, V4 Fish Eye, and AE DuoChrome.
-- **Keyframed effect import** — `--enable-extra-keyframes` samples animated OFX blur, HSL, spherize, invert, and brightness/contrast effects into short interpolated segments.
+- **Keyframed effect import** — `--enable-extra-keyframes` samples almost every animated OFX effect parameter, including Pan/Crop and track effects, into short interpolated segments.
 - **Third-party import approximations** — NewBlue, Sapphire, Boris FX, Red Giant, and HitFilm plugins map to the closest native tved effect instead of being dropped.
 - **3D Shadow** — a floor-level shadow/extrusion card for layered roomscan-style panels.
 - **Audio effects** — vibrato, tremolo, echo, reverb, chorus, flanger, phaser, bitcrush, EQ, filters, and fades.
@@ -107,7 +107,7 @@ text  2 0.5 3 "hello" size=64 color=yellow
 color 3 1   0.5 #ffffff opacity=0.35 blend=addition
 ```
 
-Each video/audio line has a track, start time, length, and media name. Extra options control the in-point, speed, reverse playback, pitch, volume, placement, fades, and effects. Audio keyframes can be written with `volkey=T,V;T,V` and `pitchkey=T,S;T,S`; pitch is evaluated per render chunk.
+Each video/audio line has a track, start time, length, and media name. Extra options control the in-point, speed, reverse playback, pitch, volume, placement, fades, and effects. Audio keyframes can be written with `volkey=T,V;T,V` and `pitchkey=T,S;T,S`; volume is frame-smooth and pitch is evaluated per render chunk.
 
 ```text
 video 2 0 3 clip in=2 x=880 y=40 w=360 h=202 opacity=0.9

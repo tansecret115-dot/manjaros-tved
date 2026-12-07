@@ -4014,6 +4014,7 @@ static const char *FX_HSLWRAP_DXT = "8efd2490-1362-4ee2-90f1-158ed2ea24ac";     
 #define VFX_PINCH FXE_PINCH
 
 typedef struct { double t, w, h, cx, cy, rot; } VKey;
+typedef struct { char id[200], preset[256]; int np; OfxParam ps[48]; } VfxAnim;
 /* A video effect read from the .veg. Layout follows VegPlayer's VegVfx: the renderer and the
  * reader share these numbers. */
 typedef struct {
@@ -4022,6 +4023,7 @@ typedef struct {
     char preset[256];                /* preset name / OFX id */
     char name[256];                  /* printable name */
     VFxKey key[6]; int nkey;
+    VfxAnim *anim;                   /* full OFX parameter keyframes for generic sampling */
     double amount, hue, sat, lum, bright, contrast, a, b;
     int invert, desat;
     double angle, cx, cy;
@@ -4227,6 +4229,43 @@ static double vfx_key_at(const VFxKey *k, double t)
     if (d < 1e-9) return k->v[i + 1];
     double u = (t - a) / d;
     return k->v[i] + (k->v[i + 1] - k->v[i]) * u;
+}
+
+static double vfx_param_at(const OfxParam *p, double t_sec)
+{
+    if (!p || p->nk <= 0) return 0;
+    double f = g_key_fps > 1e-6 ? g_key_fps : 25.0;
+    double t = t_sec * f;
+    if (t <= p->kt[0]) return p->kv[0];
+    if (t >= p->kt[p->nk - 1]) return p->kv[p->nk - 1];
+    int i = 0;
+    while (i + 1 < p->nk && p->kt[i + 1] < t) i++;
+    double d = p->kt[i + 1] - p->kt[i];
+    return d < 1e-9 ? p->kv[i + 1] : p->kv[i] + (p->kv[i + 1] - p->kv[i]) * ((t - p->kt[i]) / d);
+}
+
+static void ofx_effect(VFx *v, const char *id, const char *preset, const OfxParam *ps, int np);
+
+static void vfx_resample(VFx *v, double t_sec)
+{
+    if (!v || !v->anim) return;
+    VfxAnim *a = v->anim;
+    OfxParam ps[48];
+    memcpy(ps, a->ps, sizeof(OfxParam) * (size_t)a->np);
+    for (int i = 0; i < a->np; i++)
+        if (ps[i].nk > 1) ps[i].v[0] = vfx_param_at(&ps[i], t_sec);
+    char name[256], plugin[40], preset[256];
+    snprintf(name, sizeof name, "%s", v->name);
+    snprintf(plugin, sizeof plugin, "%s", v->plugin);
+    snprintf(preset, sizeof preset, "%s", v->preset);
+    VFx nv;
+    vfx_defaults(&nv);
+    ofx_effect(&nv, a->id, a->preset, ps, a->np);
+    snprintf(nv.name, sizeof nv.name, "%s", name);
+    snprintf(nv.plugin, sizeof nv.plugin, "%s", plugin);
+    snprintf(nv.preset, sizeof nv.preset, "%s", preset);
+    nv.anim = a;
+    *v = nv;
 }
 
 static void vfx_apply_key(VFx *v, const VFxKey *k, double t)
@@ -4882,10 +4921,24 @@ static void parse_vfx_one(const uint8_t *b, size_t bl, VFx *v)
     if (!strcmp(plug, FX_OFX)) {
         char id[200] = "", preset[256] = "";
         OfxParam ps[48];
+        memset(ps, 0, sizeof ps);
         int np = ofx_params(b, bl, id, sizeof id, preset, sizeof preset, ps, 48);
         snprintf(v->preset, sizeof v->preset, "%s", preset);
         snprintf(v->name, sizeof v->name, "%s%s%s", preset, *preset ? " " : "", id);
         ofx_effect(v, id, preset, ps, np);
+        int any = 0;
+        for (int i = 0; i < np; i++) if (ps[i].nk > 1) any = 1;
+        if (any) {
+            VfxAnim *a = malloc(sizeof(VfxAnim));
+            if (a) {
+                memset(a, 0, sizeof *a);
+                snprintf(a->id, sizeof a->id, "%s", id);
+                snprintf(a->preset, sizeof a->preset, "%s", preset);
+                a->np = np;
+                memcpy(a->ps, ps, sizeof(OfxParam) * (size_t)np);
+                v->anim = a;
+            }
+        }
     } else {
         uint32_t hdr = bl >= 4 ? rd32(b) : 0x38;
         uint32_t n = 0;
@@ -6343,11 +6396,11 @@ static VEv **keyframe_split(Veg *V, VegOpt *O, VEv **vids, int *nvp, VEv ***allo
     for (int i = 0; i < nv; i++) {
         VEv *e = vids[i];
         int has = 0;
-        for (int k = 0; k < e->nfx; k++) if (e->fx[k].nkey) has = 1;
+        for (int k = 0; k < e->nfx; k++) if (e->fx[k].nkey || e->fx[k].anim) has = 1;
         int has_pc = e->npc > 1;
         int ntfx = (e->track >= 0 && e->track < 512) ? V->ntfx[e->track] : 0;
         int has_tfx = 0;
-        for (int k = 0; k < ntfx; k++) if (V->tfx[e->track][k].nkey) has_tfx = 1;
+        for (int k = 0; k < ntfx; k++) if (V->tfx[e->track][k].nkey || V->tfx[e->track][k].anim) has_tfx = 1;
         if ((!has && !has_pc && !has_tfx) || e->gen >= 0 || e->length <= 0.001) {
             if (nout >= cap) { cap *= 2; out = realloc(out, sizeof(VEv *) * (size_t)cap); }
             out[nout++] = e;
@@ -6355,17 +6408,27 @@ static VEv **keyframe_split(Veg *V, VegOpt *O, VEv **vids, int *nvp, VEv ***allo
         }
         double *br = NULL; int nb = 0, bcap = 0;
         #define ADD_BR(x) do { double _x = (x); if (_x > 1e-6 && _x < e->length - 1e-6) {             if (nb >= bcap) { bcap = bcap ? bcap * 2 : 32; br = realloc(br, sizeof(double) * (size_t)bcap); }             br[nb++] = _x; } } while (0)
-        for (int k = 0; k < e->nfx; k++)
+        for (int k = 0; k < e->nfx; k++) {
             for (int q = 0; q < e->fx[k].nkey; q++)
                 for (int j = 0; j < e->fx[k].key[q].n; j++)
                     ADD_BR(e->fx[k].key[q].t[j] / kfps);
+            if (e->fx[k].anim)
+                for (int q = 0; q < e->fx[k].anim->np; q++)
+                    for (int j = 0; j < e->fx[k].anim->ps[q].nk; j++)
+                        ADD_BR(e->fx[k].anim->ps[q].kt[j] / kfps);
+        }
         if (has_pc)
             for (int j = 0; j < e->npc; j++) ADD_BR(e->pc[j].t);
         if (has_tfx)
-            for (int k = 0; k < ntfx; k++)
+            for (int k = 0; k < ntfx; k++) {
                 for (int q = 0; q < V->tfx[e->track][k].nkey; q++)
                     for (int j = 0; j < V->tfx[e->track][k].key[q].n; j++)
                         ADD_BR(V->tfx[e->track][k].key[q].t[j] / kfps - e->start);
+                if (V->tfx[e->track][k].anim)
+                    for (int q = 0; q < V->tfx[e->track][k].anim->np; q++)
+                        for (int j = 0; j < V->tfx[e->track][k].anim->ps[q].nk; j++)
+                            ADD_BR(V->tfx[e->track][k].anim->ps[q].kt[j] / kfps - e->start);
+            }
         #undef ADD_BR
         for (int a = 0; a < nb; a++) for (int b = a + 1; b < nb; b++)
             if (br[b] < br[a]) { double z = br[a]; br[a] = br[b]; br[b] = z; }
@@ -6396,13 +6459,17 @@ static VEv **keyframe_split(Veg *V, VegOpt *O, VEv **vids, int *nvp, VEv ***allo
                     se->trackfx_done = 1;
                 }
                 double mid = (s0 + s1) * 0.5, off = s0 * (e->rate > 0 ? e->rate : 1.0);
-                for (int k = 0; k < e->nfx; k++)
-                    for (int q = 0; q < se->fx[k].nkey; q++)
+                for (int k = 0; k < e->nfx; k++) {
+                    if (se->fx[k].anim) vfx_resample(&se->fx[k], mid);
+                    else for (int q = 0; q < se->fx[k].nkey; q++)
                         vfx_apply_key(&se->fx[k], &se->fx[k].key[q], mid);
+                }
                 if (has_tfx)
-                    for (int k = 0; k < ntfx; k++)
-                        for (int q = 0; q < se->fx[e->nfx + k].nkey; q++)
+                    for (int k = 0; k < ntfx; k++) {
+                        if (se->fx[e->nfx + k].anim) vfx_resample(&se->fx[e->nfx + k], e->start + mid);
+                        else for (int q = 0; q < se->fx[e->nfx + k].nkey; q++)
                             vfx_apply_key(&se->fx[e->nfx + k], &se->fx[e->nfx + k].key[q], e->start + mid);
+                    }
                 se->start = e->start + s0;
                 se->length = s1 - s0;
                 se->offset = e->offset + off;
