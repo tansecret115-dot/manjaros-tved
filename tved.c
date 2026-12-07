@@ -198,7 +198,7 @@ enum {
     FXE_SHADOW3D,
     /* legacy tved effects, kept so older projects and the short text options still work */
     FXE_SWIRL_DEG, FXE_BULGE, FXE_WAVE_PIX, FXE_SHARPEN, FXE_UNSHARP, FXE_PIXELATE,
-    FXE_RADIALPIXELATE, FXE_ADDNOISE, FXE_MINMAX, FXE_LAYERDIM, FXE_LINESYNC, FXE_MIRROR, FXE_FLIP, FXE_EDGES, FXE_CONV
+    FXE_RADIALPIXELATE, FXE_ADDNOISE, FXE_MINMAX, FXE_LAYERDIM, FXE_LINESYNC, FXE_GRADBG, FXE_MIRROR, FXE_FLIP, FXE_EDGES, FXE_CONV
 };
 #define FX_MAXP 512
 enum {
@@ -831,6 +831,12 @@ static int fx_parse(Project *P, int ln, Clip *c, const char *s)
     else if (!strcmp(n, "linesync") || !strcmp(n, "line_sync")) {
         f->type = FXE_LINESYNC;
         q[0] = nv > 0 ? fx_clamp(q[0], 0, 1) : 1;
+    }
+    else if (!strcmp(n, "gradbg")) {
+        f->type = FXE_GRADBG;
+        q[0] = nv > 0 ? q[0] : 0;
+        q[1] = nv > 1 ? fx_clamp(q[1], 2, 8) : 2;
+        for (int k = 2; k < 2 + (int)q[1] * 3 && k < nv; k++) q[k] = fx_clamp(q[k], 0, 1);
     }
     else if (!strcmp(n, "layerdim") || !strcmp(n, "layerdimensionality")) {
         f->type = FXE_LAYERDIM;
@@ -2386,6 +2392,22 @@ static const double FILM_CONTRAST[8] = { 1.1, 1.0, 1.1, 1.0, 1.05, 1.1, 1.2, 1.3
 static const double FILM_BRIGHT[8] = { 0.0, 0.0, 0.04, 0.0, 0.01, -0.02, 0.0, 0.03 };
 static const double FILM_FLICKER[8] = { 0.045, 0.0, 0.070, 0.0, 0.02, 0.0, 0.01, 0.02 };
 
+/* One channel of a linear multi-stop gradient. tc is a 0..1 expression. */
+static void grad_chan_expr(Str *b, int n, const double *v, const char *tc)
+{
+    Str x = {0};
+    sa(&x, "%.8f", v[n - 1]);
+    for (int i = n - 2; i >= 0; i--) {
+        double p0 = (double)i / (n - 1), p1 = (double)(i + 1) / (n - 1);
+        Str y = {0};
+        sa(&y, "if(lt(%s,%.8f),%.8f+(%.8f-%.8f)*((%s-%.8f)/%.8f),%s)",
+           tc, p1, v[i], v[i + 1], v[i], tc, p0, p1 - p0, x.s);
+        sfree(&x); x = y;
+    }
+    sa(b, "clip(%s,0,255)", x.s);
+    sfree(&x);
+}
+
 static void effects(Str *f, Project *P, Clip *c, int w, int h, const char *workdir, int lbl, double tofs)
 {
     int idx = 0;
@@ -2707,6 +2729,28 @@ static void effects(Str *f, Project *P, Clip *c, int w, int h, const char *workd
                   "[%s]lutrgb=r='clip((val-%.6f)*4,0,255)':g='clip((val-%.6f)*4,0,255)':"
                   "b='clip((val-%.6f)*4,0,255)',format=gbrp[%s];[%s][%s]alphamerge",
                l5, l4, l5, lvl, l6, l6, 64 * lvl, 64 * lvl, 64 * lvl, l7, l7, l3);
+            break;
+        }
+        case FXE_GRADBG: {
+            int n = (int)fx_clamp(e->p[1], 2, 8);
+            double ang = e->p[0] * M_PI / 180.0;
+            double ca = cos(ang), sa_ = sin(ang);
+            char tc[512];
+            snprintf(tc, sizeof tc,
+                     "clip(0.5+(X/%.9f-0.5)*%.9f+(Y/%.9f-0.5)*%.9f,0,1)",
+                     (double)(w > 1 ? w - 1 : 1), ca, (double)(h > 1 ? h - 1 : 1), sa_);
+            Str cr = {0}, cg = {0}, cb = {0};
+            double vr[8], vg[8], vb[8];
+            for (int k = 0; k < n; k++) {
+                vr[k] = fx_clamp(e->p[2 + k * 3], 0, 1) * 255;
+                vg[k] = fx_clamp(e->p[3 + k * 3], 0, 1) * 255;
+                vb[k] = fx_clamp(e->p[4 + k * 3], 0, 1) * 255;
+            }
+            grad_chan_expr(&cr, n, vr, tc);
+            grad_chan_expr(&cg, n, vg, tc);
+            grad_chan_expr(&cb, n, vb, tc);
+            sa(f, ",format=rgba,geq=r='%s':g='%s':b='%s':a='alpha(X,Y)'", cr.s, cg.s, cb.s);
+            sfree(&cr); sfree(&cg); sfree(&cb);
             break;
         }
         case FXE_LINESYNC: {
@@ -3850,6 +3894,8 @@ static const uint8_t SOLID_GEN[16] = {0xfc,0x0d,0xdd,0xd9,0x4f,0x27,0xa7,0x45,0x
 static const uint8_t TEXT_GEN[16] = {0x9d,0x78,0xe8,0x0f,0x47,0x0c,0x2a,0x44,0xaf,0xb0,0x0d,0xaf,0x97,0x66,0x93,0x17};
 static const char *NEW_SOLID_ID = "{Svfx:com.vegascreativesoftware:solidcolor}";
 static const char *OLD_SOLID_ID = "{Svfx:com.sonycreativesoftware:solidcolor}"; /* Sony-era solid colour source */
+static const char *GRADIENT_ID = "{8B5DEABC-53BD-49F6-9803-367478307A59}";        /* Sony Color Gradient generator */
+static const char *LIGHTFLARE_ID = "{Svfx:com.FXHOME.HitFilm.LightFlares}";         /* HitFilm light flares generator */
 static const uint8_t NOISE_NAME[6] = {0xce,0x30,0xa4,0x30,0xba,0x30};          /* ノイズ in UTF-16LE */
 static const uint8_t MEDIA_ID_MARK[12] = {0xff,0xff,0xff,0xff,0,0,0,0,1,0,0,0};
 static const uint8_t PRESET_MARK[12] = {0x0b,0,0,0,0x06,0x01,0,0,1,0,0,0};
@@ -3985,7 +4031,8 @@ static int colorcurves_blob(const OfxParam *p, VFx *v)
     return 1;
 }
 
-typedef struct { int type; long id; char name[128]; double rgba[4]; char text[1024]; char font[128]; int size, align; double px, py; int has_pos; } VGen;  /* type 1 solid 2 text 3 noise */
+typedef struct { int type; long id; char name[128]; double rgba[4]; char text[1024]; char font[128]; int size, align; double px, py; int has_pos;
+                 int grad_n; double grad_pos[8], grad_rgb[8][3]; } VGen;  /* type 1 solid 2 text 3 noise 4 gradient */
 
 typedef struct {
     int track, kind;                     /* kind: 0 audio, 1 video, 2 other */
@@ -4590,12 +4637,22 @@ static void ofx_effect(VFx *v, const char *id, const char *preset, const OfxPara
         for (int i = 0; i < 12; i++) v->mtx[i] = i % 5 == 0 ? 1.0f : 0.0f;
         v->mtx[3] = (float)(r * 0.5); v->mtx[7] = (float)(g * 0.5); v->mtx[11] = (float)(bb * 0.5);
     } else if (ci_contains(id, "newblue.elimageMapper")) {
-        v->type = FXE_WAVE;
-        v->prm[0] = 2; v->prm[1] = 1; v->prm[2] = 0.015; v->prm[3] = 0.015;
-        if (ci_contains(preset, "streak")) v->prm[3] = 0.04;
+        if (ci_contains(preset, "rotate")) {
+            v->type = FXE_SWIRL_DEG;
+            v->prm[0] = -22; v->prm[1] = 1;
+        } else {
+            v->type = FXE_WAVE;
+            v->prm[0] = 2; v->prm[1] = 1; v->prm[2] = 0.015; v->prm[3] = 0.015;
+            if (ci_contains(preset, "streak")) v->prm[3] = 0.045;
+            if (ci_contains(preset, "jumbotron")) { v->prm[2] = 0.025; v->prm[3] = 0.025; }
+        }
     } else if (ci_contains(id, "newblue.stcoloredpencil")) {
         v->type = FXE_LINEDRAW;
-        v->ip[0] = 0; v->prm[0] = v->prm[1] = v->prm[2] = 1; v->prm[3] = 0.6;
+        v->ip[0] = 0;
+        if (ci_contains(preset, "dark")) { v->prm[0] = v->prm[1] = v->prm[2] = 0.30; }
+        else if (ci_contains(preset, "colored")) { v->prm[0] = 1.0; v->prm[1] = 0.38; v->prm[2] = 0.10; }
+        else { v->prm[0] = v->prm[1] = v->prm[2] = 1; }
+        v->prm[3] = 0.62;
     } else if (ci_contains(id, "newblue.elactivacamera")) {
         v->type = FXE_WIGGLE;
         v->prm[0] = 25; v->prm[1] = 1.2; v->prm[2] = 0.8;
@@ -4607,8 +4664,12 @@ static void ofx_effect(VFx *v, const char *id, const char *preset, const OfxPara
     } else if (ci_contains(id, "newblue.fifilmcamera")) {
         v->type = FXE_WIGGLE;
         v->prm[0] = 35; v->prm[1] = 2.0; v->prm[2] = 1.5;
+    } else if (ci_contains(id, "newblue.fifilmcolor")) {
+        v->type = FXE_COLORCORR;
+        for (int i = 0; i < 12; i++) v->mtx[i] = i % 5 == 0 ? 1.0f : 0.0f;
+        v->mtx[0] = v->mtx[5] = v->mtx[10] = ci_contains(preset, "bright") ? 1.18f : 1.05f;
     } else if (ci_contains(id, "newblue.fefilm") || ci_contains(id, "newblue.fifilm") ||
-               ci_contains(id, "newblue.fefilmpro") || ci_contains(id, "newblue.fifilmcolor")) {
+               ci_contains(id, "newblue.fefilmpro")) {
         v->type = FXE_FILM;
         v->prm[0] = ci_contains(preset, "home") || ci_contains(preset, "worn") ? 3 :
                     ci_contains(preset, "unusable") ? 1 : 0;
@@ -5564,6 +5625,23 @@ static int media_cb(Veg *V, const char *g, size_t o, size_t sz, int isl, void *c
                         }
                     }
                 }
+            } else if (mem_find_u16_last(b, bl, LIGHTFLARE_ID)) {
+                G.type = 5;
+                snprintf(G.name, sizeof G.name, "HitFilm Light Flares");
+            } else if (mem_find_u16_last(b, bl, GRADIENT_ID)) {
+                G.type = 4;
+                snprintf(G.name, sizeof G.name, "Sony Color Gradient");
+                G.grad_n = 2;
+                G.grad_pos[0] = 0; G.grad_pos[1] = 1;
+                G.grad_rgb[0][0] = G.grad_rgb[0][1] = G.grad_rgb[0][2] = 0;
+                G.grad_rgb[1][0] = G.grad_rgb[1][1] = G.grad_rgb[1][2] = 1;
+                if (mem_find_u16_last(b, bl, "Linear Red, Green and Blue")) {
+                    G.grad_n = 3;
+                    G.grad_pos[1] = 0.5;
+                    G.grad_rgb[0][0] = 1; G.grad_rgb[0][1] = G.grad_rgb[0][2] = 0;
+                    G.grad_rgb[1][0] = 0; G.grad_rgb[1][1] = 1; G.grad_rgb[1][2] = 0;
+                    G.grad_rgb[2][0] = 0; G.grad_rgb[2][1] = 0; G.grad_rgb[2][2] = 1;
+                }
             } else if (mem_find(b, bl, TEXT_GEN, 16)) {
                 const uint8_t *j = mem_find(b, bl, (const uint8_t *)"{\\rtf", 5);
                 if (j) {
@@ -5947,6 +6025,7 @@ static const char *vfx_type_name(int t)
     case FXE_MINMAX: return "Min and Max";
     case FXE_LAYERDIM: return "Layer Dimensionality";
     case FXE_LINESYNC: return "Line Sync";
+    case FXE_GRADBG: return "Color Gradient";
     case FXE_CONV: return "Convolution Kernel";
     case FXE_UNSHARP: return "Unsharp Mask";
     default: return "effect";
@@ -6047,6 +6126,11 @@ static void emit_vfx(Str *b, const VFx *v)
         break;
     case FXE_LINESYNC:
         sa(b, " fx=\"linesync:%.9g\"", v->prm[0]);
+        break;
+    case FXE_GRADBG:
+        sa(b, " fx=\"gradbg:%.9g,%d", v->prm[0], (int)v->prm[1]);
+        for (int k = 0; k < (int)v->prm[1] * 3; k++) sa(b, ",%.9g", v->prm[2 + k]);
+        sa(b, "\"");
         break;
     case FXE_CURVES:
         sa(b, " fx=\"curves:");
@@ -6587,7 +6671,7 @@ static char *veg_to_tved(const char *vegfile, VegOpt *O)
             }
             Str bl = {0};
             if (strcmp(mode, "normal")) sa(&bl, " blend=%s", mode);
-            if (g->type == 1 || g->type == 3) {
+            if (g->type == 1 || g->type == 3 || g->type == 4 || g->type == 5) {
                 double bw = W, bh = H;
                 if (e->npc && !O->no_pancrop && fabs(e->pc[0].w) >= 1 && fabs(e->pc[0].h) >= 1) {
                     double k = fmin(W / fabs(e->pc[0].w), H / fabs(e->pc[0].h));
@@ -6600,7 +6684,20 @@ static char *veg_to_tved(const char *vegfile, VegOpt *O)
                 int rw = ((int)(x1 - x0)) / 2 * 2, rh = ((int)(y1 - y0)) / 2 * 2;
                 if (!(x0 == 0 && y0 == 0 && rw == W && rh == H)) sa(&bl, " x=%d y=%d w=%d h=%d", (int)x0, (int)y0, rw, rh);
             }
-            if (g->type == 1) {
+            if (g->type == 5) {
+                sa(&lines, "color %d %.6f %.6f #000000", t, e->start, e->length);
+                if (vlevel < 0.999) sa(&lines, " opacity=%.6f", vlevel);
+                if (!bl.s) sa(&lines, " blend=screen");
+                sa(&lines, "%s fx=\"lensflare:1,1,1,0.5,-0.5,0,0,0.5,1,1,0\"   # %s\n",
+                   bl.s ? bl.s : "", g->name);
+            } else if (g->type == 4) {
+                sa(&lines, "color %d %.6f %.6f #000000", t, e->start, e->length);
+                if (vlevel < 0.999) sa(&lines, " opacity=%.6f", vlevel);
+                sa(&lines, "%s fx=\"gradbg:0,%d", bl.s ? bl.s : "", g->grad_n);
+                for (int k = 0; k < g->grad_n * 3; k++)
+                    sa(&lines, ",%.9g", g->grad_rgb[k / 3][k % 3]);
+                sa(&lines, "\"%s   # %s\n", fdf.s ? fdf.s : "", g->name);
+            } else if (g->type == 1) {
                 double c[4];
                 for (int k = 0; k < 4; k++) c[k] = fmax(0, fmin(1, g->rgba[k]));
                 double op = c[3] * vlevel;
@@ -7039,6 +7136,7 @@ static void usage(void)
          "    minmax=MAX,H_RANGE,V_RANGE,CIRCULAR  VEGAS Min and Max\n"
          "    layerdim=SHADOW_TYPE,HEIGHT,BLUR,OPACITY,GLOW,GLOW_AMOUNT,R,G,B,DIRECTION\n"
          "    defocus=RADIUS  Defocus/bloom approximation\n"
+         "    gradbg=ANGLE,COUNT,R,G,B,...  linear multi-stop background gradient\n"
          "    linesync=SYNC   VEGAS TV line-sync displacement (0 = full, 1 = clean)\n"
          "\n"
          "audio effects (audio and av clips):\n"
