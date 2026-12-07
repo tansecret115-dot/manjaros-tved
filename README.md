@@ -107,7 +107,7 @@ text  2 0.5 3 "hello" size=64 color=yellow
 color 3 1   0.5 #ffffff opacity=0.35 blend=addition
 ```
 
-Each video/audio line has a track, start time, length, and media name. Extra options control the in-point, speed, reverse playback, pitch, volume, placement, fades, and effects.
+Each video/audio line has a track, start time, length, and media name. Extra options control the in-point, speed, reverse playback, pitch, volume, placement, fades, and effects. Audio keyframes can be written with `volkey=T,V;T,V` and `pitchkey=T,S;T,S`; pitch is evaluated per render chunk.
 
 ```text
 video 2 0 3 clip in=2 x=880 y=40 w=360 h=202 opacity=0.9
