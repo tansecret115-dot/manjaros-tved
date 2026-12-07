@@ -777,7 +777,7 @@ static int fx_parse(Project *P, int ln, Clip *c, const char *s)
     else if (!strcmp(n, "tv") || !strcmp(n, "tvlook") || !strcmp(n, "badsync")) {
         f->type = FXE_TV;
         f->ip[0] = !strcmp(n, "tvlook") ? 1 : !strcmp(n, "badsync") ? 2 : 0;
-        for (int k = 0; k < 8; k++) q[k] = nv > k ? q[k] : (k == 0 ? 1 : 0);
+        for (int k = 0; k < 8; k++) q[k] = nv > k ? q[k] : 0;
     }
     else if (!strcmp(n, "wavev")) { f->type = FXE_WAVEV; q[0] = nv ? q[0] : 1; }
     else if (!strcmp(n, "invlum")) { f->type = FXE_INVLUM; q[0] = nv ? q[0] : 1; }
@@ -2534,13 +2534,12 @@ static void effects(Str *f, Project *P, Clip *c, int w, int h, const char *workd
         case FXE_TV:
         case FXE_WAVEV: {
             if (e->type == FXE_TV) {
-                double amp = h * 0.055;
+                double sync = fx_clamp(e->p[3], 0, 1);
                 sa(f, "[%s];nullsrc=s=%dx%d:r=%g,format=gray16le,geq=lum='"
-                      "X+%.6f*sin(2*PI*0.00*Y/%d+(T+%.6f)*25)+%.6f*sin(2*PI*0.75*Y/%d-(T+%.6f)*19)+"
-                      "%.6f*sin(2*PI*1.70*Y/%d+(T+%.6f)*38)+%.6f*sin(2*PI*3.10*Y/%d-(T+%.6f)*31)+"
-                      "%.6f*sin(2*PI*6.20*Y/%d+(T+%.6f)*55)+%.6f*sin(2*PI*12.0*Y/%d-(T+%.6f)*80)'[%s];",
-                   l1, w, h, P->fps, amp / 0.75, h, tofs, amp, h, tofs, amp / 1.5, h, tofs, amp / 2.25, h, tofs,
-                   amp / 3.6, h, tofs, amp / 6.0, h, tofs, l2);
+                      "mod(mod(X+(1-%.9f)*2*(sin(Y/50+(N+%.6f)*0.28)*(13-Y/70)+sin(Y/45-(N+%.6f)*0.33)*(12.1-Y/75)+sin(Y/40+(N+%.6f)*0.38)*(11.2-Y/80)+sin(Y/35-(N+%.6f)*0.43)*(10.3-Y/85)+sin(Y/30+(N+%.6f)*0.48)*(9.4-Y/90)+sin(Y/25-(N+%.6f)*0.53)*(8.5-Y/95)+sin(Y/20+(N+%.6f)*0.58)*(7.6-Y/100)+sin(Y/15-(N+%.6f)*0.63)*(6.7-Y/105)+sin(Y/11+(N+%.6f)*0.68)*(5.8-Y/110)+sin(Y/8-(N+%.6f)*0.73)*(4.9-Y/115)+sin(Y/5+(N+%.6f)*0.78)*(4.0-Y/120)+sin(Y/3-(N+%.6f)*0.85)*(3.0-Y/125)),W)+W,W)'[%s];",
+                   l1, w, h, P->fps, sync,
+                   tofs * P->fps, tofs * P->fps, tofs * P->fps, tofs * P->fps, tofs * P->fps, tofs * P->fps,
+                   tofs * P->fps, tofs * P->fps, tofs * P->fps, tofs * P->fps, tofs * P->fps, tofs * P->fps, l2);
                 sa(f, "nullsrc=s=%dx%d:r=%g,format=gray16le,geq=lum='Y'[%s];", w, h, P->fps, l3);
             } else {
                 sa(f, "[%s];nullsrc=s=%dx%d:r=%g,format=gray16le,geq=lum='X'[%s];", l1, w, h, P->fps, l2);
@@ -4497,6 +4496,7 @@ static void ofx_effect(VFx *v, const char *id, const char *preset, const OfxPara
     if (ci_contains(id, ":tvsimulator")) {
         v->type = FXE_TV;
         v->ip[0] = 0;
+        v->prm[3] = ofx_get(ps, np, "LineSync", 0);
         return;
     }
     if (ci_contains(id, ":addnoise")) {
@@ -7256,6 +7256,7 @@ static void usage(void)
          "                CURVE: linear (default audio) fast slow smooth (default video) sharp\n"
          "  shadow=DX,DY[,BLUR[,OPACITY]]  drop shadow (pixels; default 8,8,6,0.6; shadow=1 = default)\n"
          "  tv=1 / wavev=1  TV / VHS wobble          invlum=1  invert brightness only\n"
+         "  fx=\"tv:...,LINE_SYNC\"  fourth TV value: 0 = full line sync, 1 = clean\n"
          "  punch=A       0..2 contrast+colour boost  chmix=9 weights  channel mixer\n"
          "  fx=\"NAME[:numbers]\"  any Vegas effect, repeatable and applied in order:\n"
          "    invert=A gray=A hsl=H,S,L sepia=A or sepia=STRENGTH,FALLOFF,R,G,B\n"
