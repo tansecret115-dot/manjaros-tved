@@ -200,7 +200,7 @@ enum {
     FXE_SHADOW3D,
     /* legacy tved effects, kept so older projects and the short text options still work */
     FXE_SWIRL_DEG, FXE_BULGE, FXE_WAVE_PIX, FXE_SHARPEN, FXE_UNSHARP, FXE_PIXELATE,
-    FXE_RADIALPIXELATE, FXE_ADDNOISE, FXE_MINMAX, FXE_LAYERDIM, FXE_LINESYNC, FXE_GRADBG, FXE_MIRROR, FXE_FLIP, FXE_EDGES, FXE_CONV
+    FXE_RADIALPIXELATE, FXE_ADDNOISE, FXE_MINMAX, FXE_LAYERDIM, FXE_LINESYNC, FXE_GRADBG, FXE_COLORPENCIL, FXE_MIRROR, FXE_FLIP, FXE_EDGES, FXE_CONV
 };
 #define FX_MAXP 512
 enum {
@@ -840,6 +840,15 @@ static int fx_parse(Project *P, int ln, Clip *c, const char *s)
         q[0] = nv > 0 ? q[0] : 0;
         q[1] = nv > 1 ? fx_clamp(q[1], 2, 8) : 2;
         for (int k = 2; k < 2 + (int)q[1] * 3 && k < nv; k++) q[k] = fx_clamp(q[k], 0, 1);
+    }
+    else if (!strcmp(n, "colorpencil") || !strcmp(n, "pencil")) {
+        f->type = FXE_COLORPENCIL;
+        double d[9] = {0, 1, 0, 1.1, 0.6, 0.7, 1, 1, 1};
+        for (int k = 0; k < 9; k++) q[k] = nv > k ? q[k] : d[k];
+        q[1] = fx_clamp(q[1], 0, 2); q[2] = fx_clamp(q[2], -0.5, 0.5);
+        q[3] = fx_clamp(q[3], 0.2, 3); q[4] = fx_clamp(q[4], 0.02, 1);
+        q[5] = fx_clamp(q[5], 0, 1);
+        for (int k = 6; k < 9; k++) q[k] = fx_clamp(q[k], 0, 2);
     }
     else if (!strcmp(n, "layerdim") || !strcmp(n, "layerdimensionality")) {
         f->type = FXE_LAYERDIM;
@@ -2806,6 +2815,23 @@ static void effects(Str *f, Project *P, Clip *c, int w, int h, const char *workd
             sfree(&cr); sfree(&cg); sfree(&cb);
             break;
         }
+        case FXE_COLORPENCIL: {
+            double sat = fx_clamp(e->p[1], 0, 2), bright = fx_clamp(e->p[2], -0.5, 0.5);
+            double con = fx_clamp(e->p[3], 0.2, 3), det = fx_clamp(e->p[4], 0.02, 1);
+            double fill = fx_clamp(e->p[5], 0, 1);
+            double lo = 0.03 + det * 0.12, hi = lo + 0.06 + det * 0.16;
+            fx_label(l1, sizeof l1, lbl, idx, "p0");
+            fx_label(l2, sizeof l2, lbl, idx, "p1");
+            fx_label(l3, sizeof l3, lbl, idx, "p2");
+            sa(f, ",format=rgba,split[%s][%s];[%s]format=gray,edgedetect=low=%.4f:high=%.4f,negate,format=gbrp[%s];"
+                  "[%s]format=gbrp,eq=saturation=%.4f:brightness=%.4f:contrast=%.4f,"
+                  "lutrgb=r='clip(val*%.4f,0,255)':g='clip(val*%.4f,0,255)':b='clip(val*%.4f,0,255)'[%s];"
+                  "[%s][%s]blend=all_mode=multiply:all_opacity=%.4f,format=rgba",
+               l1, l2, l2, lo, hi, l3,
+               l1, sat, bright, con, fx_clamp(e->p[6], 0, 2), fx_clamp(e->p[7], 0, 2),
+               fx_clamp(e->p[8], 0, 2), l1, l1, l3, fill);
+            break;
+        }
         case FXE_LINESYNC: {
             double sync = fx_clamp(e->p[0], 0, 1);
             if (sync >= 0.9999) break;
@@ -4748,12 +4774,17 @@ static void ofx_effect(VFx *v, const char *id, const char *preset, const OfxPara
             if (ci_contains(preset, "jumbotron")) { v->prm[2] = 0.025; v->prm[3] = 0.025; }
         }
     } else if (ci_contains(id, "newblue.stcoloredpencil")) {
-        v->type = FXE_LINEDRAW;
-        v->ip[0] = 0;
-        if (ci_contains(preset, "dark")) { v->prm[0] = v->prm[1] = v->prm[2] = 0.30; }
-        else if (ci_contains(preset, "colored")) { v->prm[0] = 1.0; v->prm[1] = 0.38; v->prm[2] = 0.10; }
-        else { v->prm[0] = v->prm[1] = v->prm[2] = 1; }
-        v->prm[3] = 0.62;
+        v->type = FXE_COLORPENCIL;
+        if (ci_contains(preset, "dark")) {
+            double q[9] = {0, 0.45, -0.03, 1.15, 0.55, 0.72, 0.62, 0.62, 0.68};
+            for (int k = 0; k < 9; k++) v->prm[k] = q[k];
+        } else if (ci_contains(preset, "colored")) {
+            double q[9] = {0, 1.25, 0.0, 1.10, 0.72, 0.78, 1.12, 0.72, 0.52};
+            for (int k = 0; k < 9; k++) v->prm[k] = q[k];
+        } else {
+            double q[9] = {0, 0.9, 0.02, 1.10, 0.65, 0.74, 1.0, 1.0, 1.0};
+            for (int k = 0; k < 9; k++) v->prm[k] = q[k];
+        }
     } else if (ci_contains(id, "newblue.elactivacamera")) {
         v->type = FXE_WIGGLE;
         v->prm[0] = 25; v->prm[1] = 1.2; v->prm[2] = 0.8;
@@ -6141,6 +6172,7 @@ static const char *vfx_type_name(int t)
     case FXE_LAYERDIM: return "Layer Dimensionality";
     case FXE_LINESYNC: return "Line Sync";
     case FXE_GRADBG: return "Color Gradient";
+    case FXE_COLORPENCIL: return "Colored Pencil";
     case FXE_CONV: return "Convolution Kernel";
     case FXE_UNSHARP: return "Unsharp Mask";
     default: return "effect";
@@ -6245,6 +6277,11 @@ static void emit_vfx(Str *b, const VFx *v)
     case FXE_GRADBG:
         sa(b, " fx=\"gradbg:%.9g,%d", v->prm[0], (int)v->prm[1]);
         for (int k = 0; k < (int)v->prm[1] * 3; k++) sa(b, ",%.9g", v->prm[2 + k]);
+        sa(b, "\"");
+        break;
+    case FXE_COLORPENCIL:
+        sa(b, " fx=\"colorpencil:");
+        for (int i = 0; i < 9; i++) sa(b, "%s%.9g", i ? "," : "", v->prm[i]);
         sa(b, "\"");
         break;
     case FXE_CURVES:
@@ -7291,6 +7328,7 @@ static void usage(void)
          "    layerdim=SHADOW_TYPE,HEIGHT,BLUR,OPACITY,GLOW,GLOW_AMOUNT,R,G,B,DIRECTION\n"
          "    defocus=RADIUS  Defocus/bloom approximation\n"
          "    gradbg=ANGLE,COUNT,R,G,B,...  linear multi-stop background gradient\n"
+         "    colorpencil=SAT,BRIGHT,CONTRAST,DETAIL,FILL,R,G,B  colored-pencil approximation\n"
          "    linesync=SYNC   VEGAS TV line-sync displacement (0 = full, 1 = clean)\n"
          "\n"
          "audio effects (audio and av clips):\n"
