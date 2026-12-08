@@ -169,8 +169,12 @@ Run `./tved help` for the full effect list and parameter layouts.
 | `tved edit PROJECT` | Open the terminal timeline editor. |
 | `tved import X.veg -o X.tved` | Convert a VEGAS project. |
 | `tved veginfo X.veg` | Inspect a VEGAS project's tracks, sources, and effects. |
+| `tved relink PROJECT [-o OUT] [--search DIR]` | Find missing media by filename and rewrite paths. |
+| `tved pack PROJECT -o DIR [--search DIR]` | Copy media and write a portable project folder. |
 
 `PROJECT` can also be a `.veg` file for `render`, `check`, `frame`, and `timeline`; it is imported on the fly.
+
+`relink` searches the project folder, `$HOME`, mounted drives, and any `--search` folders by filename. `pack` relinks, copies every media file into `DIR/media/`, and writes a project beside it that uses relative paths.
 
 ## TUI keys
 

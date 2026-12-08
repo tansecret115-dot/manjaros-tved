@@ -35,6 +35,8 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <glob.h>
+#include <dirent.h>
+#include <limits.h>
 #include <time.h>
 #include <unistd.h>
 #include <stdint.h>
@@ -7183,6 +7185,8 @@ static void usage(void)
          "  tved edit     PROJECT [veg options]  VEGAS-style terminal timeline editor\n"
          "  tved import   X.veg [veg options] [-o X.tved]   turn a Vegas project into a tved project\n"
          "  tved veginfo  X.veg                         list a Vegas project's tracks, sources, effects\n"
+         "  tved relink   PROJECT [-o OUT] [--search DIR]  find missing media by filename\n"
+         "  tved pack     PROJECT -o DIR [--search DIR]    copy media and write a portable project\n"
          "\n"
          "PROJECT can also be a .veg file (render, check, frame and timeline import it on the fly).\n"
          "Vegas import options (for import, render, frame, edit):\n"
@@ -9363,6 +9367,201 @@ static int tui_editor(Ed *E)
     return 0;
 }
 
+/* ---- relink / pack ------------------------------------------------------- */
+
+static const char *path_leaf(const char *p)
+{
+    const char *a = strrchr(p, '/'), *b = strrchr(p, '\\');
+    return b > a ? b + 1 : a ? a + 1 : p;
+}
+
+static int leaf_eq(const char *path, const char *want)
+{
+    return strcasecmp(path_leaf(path), want) == 0;
+}
+
+static int search_tree(const char *dir, const char *want, char *out, size_t n, int depth)
+{
+    if (depth > 14) return 0;
+    DIR *d = opendir(dir);
+    if (!d) return 0;
+    struct dirent *de;
+    int found = 0;
+    while (!found && (de = readdir(d))) {
+        if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
+        char path[PATH_MAX];
+        snprintf(path, sizeof path, "%s/%s", dir, de->d_name);
+        struct stat st;
+        if (stat(path, &st) != 0) continue;
+        if (S_ISDIR(st.st_mode)) {
+            if (depth < 14) found = search_tree(path, want, out, n, depth + 1);
+        } else if (S_ISREG(st.st_mode) && leaf_eq(path, want)) {
+            snprintf(out, n, "%s", path);
+            found = 1;
+        }
+    }
+    closedir(d);
+    return found;
+}
+
+static int is_abs_path(const char *p)
+{
+    return p[0] == '/' || (isalpha((unsigned char)p[0]) && p[1] == ':') ||
+           (p[0] == '\\' && p[1] == '\\');
+}
+
+static int resolve_media_path(const char *project_dir, const char *path,
+                              char **roots, int nroots, char *out, size_t n)
+{
+    if (access(path, R_OK) == 0) {
+        snprintf(out, n, "%s", path);
+        return 1;
+    }
+    if (!is_abs_path(path)) {
+        char cand[PATH_MAX];
+        snprintf(cand, sizeof cand, "%s/%s", project_dir, path);
+        if (access(cand, R_OK) == 0) { snprintf(out, n, "%s", cand); return 1; }
+    }
+    const char *want = path_leaf(path);
+    for (int i = 0; i < nroots; i++)
+        if (search_tree(roots[i], want, out, n, 0)) return 1;
+    return 0;
+}
+
+static int mkdir_p_rec(const char *path)
+{
+    char tmp[PATH_MAX];
+    snprintf(tmp, sizeof tmp, "%s", path);
+    size_t len = strlen(tmp);
+    if (!len) return 0;
+    for (size_t i = 1; i <= len; i++) {
+        if (tmp[i] == '/' || tmp[i] == 0) {
+            char c = tmp[i];
+            tmp[i] = 0;
+            if (tmp[0] && mkdir(tmp, 0755) != 0 && errno != EEXIST) return 0;
+            tmp[i] = c;
+        }
+    }
+    return 1;
+}
+
+static int copy_file(const char *src, const char *dst)
+{
+    FILE *a = fopen(src, "rb"), *b = fopen(dst, "wb");
+    if (!a || !b) { if (a) fclose(a); if (b) fclose(b); return 0; }
+    char buf[65536];
+    size_t n;
+    int ok = 1;
+    while ((n = fread(buf, 1, sizeof buf, a)) > 0)
+        if (fwrite(buf, 1, n, b) != n) { ok = 0; break; }
+    if (ferror(a)) ok = 0;
+    fclose(a); fclose(b);
+    return ok;
+}
+
+static void collect_search_roots(const char *project_dir, char **argv, int argc,
+                                 char **roots, int *nr, int max)
+{
+    *nr = 0;
+    if (*nr < max) roots[(*nr)++] = strdup(project_dir);
+    for (int i = 0; i < argc; i++)
+        if ((!strcmp(argv[i], "--search") || !strcmp(argv[i], "--media-dir")) && i + 1 < argc) {
+            char ab[PATH_MAX];
+            abs_path(argv[i + 1], ab, sizeof ab);
+            roots[(*nr)++] = strdup(ab);
+        }
+    if (*nr == 1) {
+        const char *h = getenv("HOME");
+        if (h && *nr < max) roots[(*nr)++] = strdup(h);
+        const char *u = getenv("USER");
+        char m[PATH_MAX];
+        if (u && *nr < max) { snprintf(m, sizeof m, "/run/media/%s", u); roots[(*nr)++] = strdup(m); }
+        if (*nr < max) roots[(*nr)++] = strdup("/mnt");
+        if (*nr < max) roots[(*nr)++] = strdup("/media");
+    }
+}
+
+static int relink_file(const char *file, const char *outfile, char **roots, int nroots,
+                       int dry, int do_pack, const char *packdir)
+{
+    FILE *fp = fopen(file, "r");
+    if (!fp) { fprintf(stderr, "tved: cannot open %s\n", file); return 0; }
+    char dir[PATH_MAX];
+    snprintf(dir, sizeof dir, "%s", file);
+    char *sl = strrchr(dir, '/');
+    if (sl) *sl = 0; else snprintf(dir, sizeof dir, ".");
+    Str out = {0};
+    char *line = NULL; size_t cap = 0;
+    int changed = 0, missing = 0;
+    char (*pairs)[2][PATH_MAX] = NULL;
+    int npairs = 0;
+    if (do_pack) {
+        char md[PATH_MAX];
+        snprintf(md, sizeof md, "%s/media", packdir);
+        if (!mkdir_p_rec(packdir) || !mkdir_p_rec(md)) { fclose(fp); return 0; }
+    }
+    while (getline(&line, &cap, fp) >= 0) {
+        char copy[8192];
+        snprintf(copy, sizeof copy, "%s", line);
+        char *t[4]; int bad = 0;
+        int n = tokenize(copy, t, 4, &bad);
+        if (n >= 3 && !strcmp(t[0], "media") && !bad) {
+            char found[PATH_MAX];
+            if (resolve_media_path(dir, t[2], roots, nroots, found, sizeof found)) {
+                if (strcmp(found, t[2])) changed++;
+                if (do_pack) {
+                    char base[512], rel[PATH_MAX], dst[PATH_MAX];
+                    snprintf(base, sizeof base, "%s", path_leaf(found));
+                    /* keep names unique inside the pack */
+                    int dup = 0;
+                    for (int i = 0; i < npairs; i++) if (!strcmp(pairs[i][1], base)) dup = 1;
+                    if (dup) {
+                        char stem[512], ext[64] = "";
+                        snprintf(stem, sizeof stem, "%s", base);
+                        char *dot = strrchr(stem, '.');
+                        if (dot && dot != stem) { snprintf(ext, sizeof ext, "%s", dot); *dot = 0; }
+                        for (int k = 2; ; k++) {
+                            snprintf(base, sizeof base, "%s_%d%s", stem, k, ext);
+                            dup = 0;
+                            for (int i = 0; i < npairs; i++) if (!strcmp(pairs[i][1], base)) dup = 1;
+                            if (!dup) break;
+                        }
+                    }
+                    snprintf(rel, sizeof rel, "media/%s", base);
+                    snprintf(dst, sizeof dst, "%s/%s", packdir, rel);
+                    pairs = realloc(pairs, sizeof(*pairs) * (size_t)(npairs + 1));
+                    snprintf(pairs[npairs][0], PATH_MAX, "%s", t[1]);
+                    snprintf(pairs[npairs][1], PATH_MAX, "%s", base);
+                    npairs++;
+                    if (!copy_file(found, dst)) {
+                        fprintf(stderr, "tved: could not copy %s\n", found);
+                        missing++;
+                    }
+                    sa(&out, "media "); quote_tved(&out, t[1]); sa(&out, " "); quote_tved(&out, rel); sa(&out, "\n");
+                } else {
+                    sa(&out, "media "); quote_tved(&out, t[1]); sa(&out, " "); quote_tved(&out, found); sa(&out, "\n");
+                }
+            } else {
+                missing++;
+                fprintf(stderr, "tved: missing media: %s (from %s)\n", t[2], t[1]);
+                if (do_pack) { free(line); fclose(fp); free(out.s); free(pairs); return 0; }
+                sa(&out, "%s", line);
+            }
+        } else sa(&out, "%s", line);
+    }
+    free(line); fclose(fp);
+    if (dry) {
+        printf("%d media path(s) changed, %d missing\n", changed, missing);
+        free(out.s); free(pairs);
+        return missing == 0;
+    }
+    if (!outfile) outfile = file;
+    int ok = write_file(outfile, out.s);
+    free(out.s); free(pairs);
+    if (ok) printf("%d media path(s) changed, %d missing\n", changed, missing);
+    return ok && missing == 0;
+}
+
 int main(int argc, char **argv)
 {
     setlocale(LC_NUMERIC, "C");
@@ -9426,6 +9625,36 @@ int main(int argc, char **argv)
         free(text);
         if (okw) printf("wrote %s\n", out);
         return okw ? 0 : 1;
+    }
+    if (!strcmp(cmd, "relink")) {
+        const char *out = NULL, *file = argv[2];
+        int inplace = 0, dry = 0;
+        char *roots[64]; int nroots = 0;
+        for (int i = 3; i < argc; i++) {
+            if (!strcmp(argv[i], "-o") && i + 1 < argc) out = argv[++i];
+            else if (!strcmp(argv[i], "--in-place")) inplace = 1;
+            else if (!strcmp(argv[i], "--dry-run")) dry = 1;
+            else if (!strcmp(argv[i], "--search") || !strcmp(argv[i], "--media-dir")) { if (i + 1 < argc) i++; }
+            else { fprintf(stderr, "tved: unknown relink option %s\n", argv[i]); return 1; }
+        }
+        char defout[PATH_MAX];
+        if (!out && !inplace) { snprintf(defout, sizeof defout, "%s.relinked.tved", file); out = defout; }
+        collect_search_roots(file, argv, argc, roots, &nroots, 64);
+        return relink_file(file, inplace ? file : out, roots, nroots, dry, 0, NULL) ? 0 : 1;
+    }
+    if (!strcmp(cmd, "pack")) {
+        const char *file = argv[2], *packdir = NULL;
+        char *roots[64]; int nroots = 0;
+        for (int i = 3; i < argc; i++) {
+            if (!strcmp(argv[i], "-o") && i + 1 < argc) packdir = argv[++i];
+            else if (!strcmp(argv[i], "--search") || !strcmp(argv[i], "--media-dir")) { if (i + 1 < argc) i++; }
+            else { fprintf(stderr, "tved: unknown pack option %s\n", argv[i]); return 1; }
+        }
+        if (!packdir) { fprintf(stderr, "tved: pack needs -o DIR\n"); return 1; }
+        char outfile[PATH_MAX];
+        snprintf(outfile, sizeof outfile, "%s/%s", packdir, path_leaf(file));
+        collect_search_roots(file, argv, argc, roots, &nroots, 64);
+        return relink_file(file, outfile, roots, nroots, 0, 1, packdir) ? 0 : 1;
     }
     Project P;
     int ok;
