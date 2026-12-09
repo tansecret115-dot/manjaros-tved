@@ -3675,7 +3675,24 @@ static void build_graph(Project *P, const Opt *o, Clip **vis, int nvis, double t
             atempo(f, c->speed);
             double pitch_val = c->pitch;
             if (c->npitchk > 1) pitch_val = audio_key_at(c->pitch_t, c->pitch_v, c->npitchk, skip + ln * 0.5);
-            if (pitch_val) {
+            int pitch_commands = c->npitchk > 1;
+            char pitch_file[PATH_MAX] = "";
+            if (pitch_commands) {
+                snprintf(pitch_file, sizeof pitch_file, "%s/pitch_%d_%.6f.cmd", workdir, c->line, t0);
+                FILE *pf = fopen(pitch_file, "w");
+                if (!pf) pitch_commands = 0;
+                else {
+                    double r0 = pow(2, audio_key_at(c->pitch_t, c->pitch_v, c->npitchk, skip) / 12);
+                    for (double kt = 0; kt <= ln + 1e-9; kt += 0.02) {
+                        double pv = audio_key_at(c->pitch_t, c->pitch_v, c->npitchk, skip + kt);
+                        fprintf(pf, "%.6f [enter] rubberband@rb%d pitch %.9f;\n", kt, c->line, pow(2, pv / 12));
+                    }
+                    fclose(pf);
+                    sa(f, ",asendcmd=f="); fesc(f, pitch_file);
+                    sa(f, ",rubberband@rb%d=pitch=%.9f", c->line, r0);
+                }
+            }
+            if (!pitch_commands && pitch_val) {
                 double r = pow(2, pitch_val / 12);
                 if (P->rubberband) sa(f, ",rubberband=pitch=%.8f", r);
                 else { sa(f, ",asetrate=%.3f,aresample=%d", P->ar * r, P->ar); atempo(f, 1 / r); }
@@ -7273,7 +7290,7 @@ static void usage(void)
          "  in     where to start in the source (seconds)   speed  playback rate (2 = twice as fast)\n"
          "  reverse=1  play the clip backwards              pitch  semitones (+12 = octave up)\n"
          "  vol    volume (1 = unchanged)              volkey=T,V;T,V  animated audio gain\n"
-         "  pitchkey=T,S;T,S  animated pitch in semitones (stepped per render chunk)\n"
+         "  pitchkey=T,S;T,S  animated pitch in semitones (smooth with pitch rubberband)\n"
          "  x y w h  where the clip's frame goes (default: the whole frame). The picture is fitted\n"
          "         inside keeping its shape; the rest is see-through, so lower tracks show\n"
          "  win    Pan/Crop like Vegas: the part of the source to show, centre x,y and width,height\n"

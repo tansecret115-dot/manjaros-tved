@@ -39,7 +39,7 @@ It also includes a VEGAS-style TUI with a live preview, timeline, clip trimming,
 - A C compiler and `libm`
 - `ffmpeg` and `ffprobe` in `PATH`
 - For MP4 output: an ffmpeg build with `libx264` and AAC
-- Optional: ffmpeg's `rubberband` filter for high-quality pitch shifting
+- ffmpeg's `rubberband` filter for high-quality and keyframed pitch shifting
 - A terminal with Unicode support for the TUI
 
 ## Build
@@ -107,7 +107,7 @@ text  2 0.5 3 "hello" size=64 color=yellow
 color 3 1   0.5 #ffffff opacity=0.35 blend=addition
 ```
 
-Each video/audio line has a track, start time, length, and media name. Extra options control the in-point, speed, reverse playback, pitch, volume, placement, fades, and effects. Audio keyframes can be written with `volkey=T,V;T,V` and `pitchkey=T,S;T,S`; volume is frame-smooth and pitch is evaluated per render chunk.
+Each video/audio line has a track, start time, length, and media name. Extra options control the in-point, speed, reverse playback, pitch, volume, placement, fades, and effects. Audio keyframes can be written with `volkey=T,V;T,V` and `pitchkey=T,S;T,S`; volume is frame-smooth and pitch is lerped every 20 ms through ffmpeg rubberband.
 
 ```text
 video 2 0 3 clip in=2 x=880 y=40 w=360 h=202 opacity=0.9
@@ -261,7 +261,7 @@ Common options:
 - VEGAS import is best-effort. Unsupported VEGAS or third-party plugins are reported and skipped.
 - Some NewBlue/third-party looks are approximated by preset name because their original engines are not available.
 - Complex effect chains, especially per-pixel warps and blurs, can render slowly at high resolution.
-- `pitch rubberband` requires ffmpeg's rubberband filter; use `pitch resample` otherwise.
+- `pitch rubberband` requires ffmpeg's rubberband filter; keyframed `pitchkey` also requires it for smooth updates.
 - `.veg` files often reference Windows paths; use the media replacement options above.
 - The TUI is designed for a reasonably large terminal. Smaller windows still work but hide some detail.
 
