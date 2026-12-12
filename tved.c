@@ -8,6 +8,7 @@
  *   tved timeline project.tved [WIDTH]         draw the tracks as text
  *   tved frame    project.tved TIME out.png    render one frame (fast preview)
  *   tved render   project.tved -o out.mp4 [options]
+ *   tved exportsh project.tved -o project.sh   write a standalone ffmpeg script
  *   tved edit     project.tved                VEGAS-style terminal timeline editor
  *
  * Video effects use the same maths as VegPlayer's VEGAS-fitted shaders: colour effects are
@@ -117,6 +118,11 @@ static int ends_with_ci(const char *s, const char *suf)
     for (size_t i = 0; i < b; i++)
         if (tolower((unsigned char)s[a - b + i]) != tolower((unsigned char)suf[i])) return 0;
     return 1;
+}
+
+static int is_vegas_project(const char *p)
+{
+    return ends_with_ci(p, ".veg") || ends_with_ci(p, ".vf");
 }
 
 static int is_image(const char *p)
@@ -3977,6 +3983,252 @@ static int render(Project *P, Opt *o)
     return rc;
 }
 
+
+/* ---------------------------------------------------------------- exportsh */
+
+static const char B64CHARS[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+static int b64_encode_file(Str *b, const char *path)
+{
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    unsigned char in[57];
+    size_t n;
+    int col = 0;
+    while ((n = fread(in, 1, sizeof in, f)) > 0) {
+        for (size_t i = 0; i < n; i += 3) {
+            unsigned v = (unsigned)in[i] << 16;
+            int rem = (int)(n - i);
+            if (rem > 1) v |= (unsigned)in[i + 1] << 8;
+            if (rem > 2) v |= (unsigned)in[i + 2];
+            char q[4];
+            q[0] = B64CHARS[(v >> 18) & 63];
+            q[1] = B64CHARS[(v >> 12) & 63];
+            q[2] = rem > 1 ? B64CHARS[(v >> 6) & 63] : '=';
+            q[3] = rem > 2 ? B64CHARS[v & 63] : '=';
+            for (int k = 0; k < 4; k++) {
+                sa(b, "%c", q[k]);
+                if (++col == 76) { sa(b, "\n"); col = 0; }
+            }
+        }
+    }
+    int ok = !ferror(f);
+    fclose(f);
+    if (col) sa(b, "\n");
+    return ok;
+}
+
+static void sh_tmp_aux_path(Str *b, const char *rel)
+{
+    sa(b, "\"$TMP/tved-export-files/");
+    for (; *rel; rel++) {
+        if (*rel == '\\' || *rel == '"' || *rel == '$' || *rel == '`') sa(b, "\\%c", *rel);
+        else sa(b, "%c", *rel);
+    }
+    sa(b, "\"");
+}
+
+static int export_pack_file(Str *b, const char *abs, const char *rel, int *id)
+{
+    char parent[PATH_MAX];
+    snprintf(parent, sizeof parent, "%s", rel);
+    char *slash = strrchr(parent, '/');
+    if (slash) {
+        *slash = 0;
+        if (parent[0]) {
+            sa(b, "mkdir -p ");
+            sh_tmp_aux_path(b, parent);
+            sa(b, "\n");
+        }
+    }
+    int code = (*id)++;
+    sa(b, "decode_to ");
+    sh_tmp_aux_path(b, rel);
+    sa(b, " <<'TVED_B64_%04d'\n", code);
+    if (!b64_encode_file(b, abs)) return 0;
+    sa(b, "TVED_B64_%04d\n\n", code);
+    return 1;
+}
+
+static void export_pack_dir(Str *b, const char *root, const char *rel, int *id)
+{
+    DIR *d = opendir(root);
+    if (!d) return;
+    struct dirent *de;
+    while ((de = readdir(d))) {
+        if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
+        char abs[PATH_MAX], r[PATH_MAX];
+        snprintf(abs, sizeof abs, "%s/%s", root, de->d_name);
+        if (rel[0]) snprintf(r, sizeof r, "%s/%s", rel, de->d_name);
+        else snprintf(r, sizeof r, "%s", de->d_name);
+        struct stat st;
+        if (stat(abs, &st) != 0) continue;
+        if (S_ISDIR(st.st_mode)) export_pack_dir(b, abs, r, id);
+        else if (S_ISREG(st.st_mode) && !export_pack_file(b, abs, r, id))
+            fprintf(stderr, "tved: could not read %s for the exported script\n", abs);
+    }
+    closedir(d);
+}
+
+static void export_graph_block(Str *s, int k, const Str *g)
+{
+    int id = k + 1;
+    sa(s, "cat > \"$TMP/filter_%03d.txt\" <<'TVED_GRAPH_%04d'\n", id, id);
+    sa(s, "%s", g->s ? g->s : "");
+    if (g->n && g->s[g->n - 1] != '\n') sa(s, "\n");
+    sa(s, "TVED_GRAPH_%04d\n\n", id);
+}
+
+/* Write a self-contained shell script whose ffmpeg commands are exactly the ones
+ * tved would run. Generated LUTs, warp maps, text files and pitch scripts are
+ * embedded as base64 so the receiving machine only needs ffmpeg. */
+static int export_sh(Project *P, Opt *o, const char *script_path, const char *label)
+{
+    if (!o->out) { fprintf(stderr, "tved: exportsh needs an output video path\n"); return 1; }
+    char vout[PATH_MAX];
+    abs_path(o->out, vout, sizeof vout);
+    o->out = vout;
+    for (int i = 0; i < P->nm; i++) {
+        char ap[2048];
+        abs_path(P->m[i].path, ap, sizeof ap);
+        snprintf(P->m[i].path, sizeof P->m[i].path, "%s", ap);
+    }
+    if (P->font[0]) {
+        char fa[2048];
+        abs_path(P->font, fa, sizeof fa);
+        snprintf(P->font, sizeof P->font, "%s", fa);
+    }
+
+    double end = project_end(P);
+    double from = o->from > 0 ? o->from : 0, to = o->to > 0 ? fmin(o->to, end) : end;
+    from = floor(from * P->fps + 1e-6) / P->fps;
+    to = ceil(to * P->fps - 1e-3) / P->fps;
+    if (to - from < 1.0 / P->fps) {
+        fprintf(stderr, "tved: nothing to export (%.3f-%.3f s)\n", from, to);
+        return 1;
+    }
+
+    long tot_fr = lround((to - from) * P->fps);
+    long chunk_fr = lround(o->chunk * P->fps);
+    if (chunk_fr < 1) chunk_fr = 1;
+    int nch = (int)((tot_fr + chunk_fr - 1) / chunk_fr);
+    if (nch < 1) nch = 1;
+
+    char stage[PATH_MAX];
+    const char *td = getenv("TMPDIR");
+    snprintf(stage, sizeof stage, "%s/tved-export.XXXXXX", td && td[0] ? td : "/tmp");
+    if (!mkdtemp(stage)) {
+        fprintf(stderr, "tved: can't create a temporary export directory: %s\n", strerror(errno));
+        return 1;
+    }
+    char auxabs[PATH_MAX];
+    snprintf(auxabs, sizeof auxabs, "%s/tved-export-files", stage);
+    if (mkdir(auxabs, 0755) != 0 && errno != EEXIST) {
+        fprintf(stderr, "tved: can't create %s: %s\n", auxabs, strerror(errno));
+        Str rm = {0};
+        sa(&rm, "rm -rf "); shq(&rm, stage); run(rm.s); sfree(&rm);
+        return 1;
+    }
+
+    char cwd[PATH_MAX];
+    if (!getcwd(cwd, sizeof cwd)) cwd[0] = 0;
+    int nvis;
+    Clip **vis = visual_list(P, &nvis);
+    InSpec *used = malloc(sizeof(InSpec) * (size_t)(P->nc + P->nm + 1));
+    Str *graphs = calloc((size_t)nch, sizeof *graphs);
+    char **cmds = calloc((size_t)nch, sizeof *cmds);
+    double *len = calloc((size_t)nch, sizeof *len);
+    int nused = 0, rc = 0;
+
+    if (chdir(stage) != 0) {
+        fprintf(stderr, "tved: can't enter %s: %s\n", stage, strerror(errno));
+        rc = 1;
+        goto done;
+    }
+    for (int k = 0; k < nch; k++) {
+        double t0 = from + (double)(k * chunk_fr) / P->fps;
+        double t1 = (k == nch - 1) ? to : from + (double)((k + 1) * chunk_fr) / P->fps;
+        len[k] = t1 - t0;
+        build_graph(P, o, vis, nvis, t0, t1, !o->no_audio, "tved-export-files", &graphs[k], used, &nused);
+        Str c = {0};
+        sa(&c, "\"$FFMPEG\" -y -hide_banner -loglevel error -nostdin");
+        input_args(&c, P, used, nused);
+        sa(&c, " \"$FILTEROPT\" \"$TMP/filter_%03d.txt\" -map '[vout]'", k + 1);
+        if (!o->no_audio) sa(&c, " -map '[aout]'");
+        video_args(&c, o);
+        sa(&c, o->no_audio ? " -an" : " -c:a pcm_s16le");
+        sa(&c, " -t %.6f \"$TMP/part_%03d.mkv\"\n", t1 - t0, k + 1);
+        cmds[k] = c.s;
+    }
+    if (cwd[0] && chdir(cwd) != 0)
+        fprintf(stderr, "tved: warning: can't return to %s\n", cwd);
+
+    Str aux = {0};
+    int b64id = 1;
+    export_pack_dir(&aux, auxabs, "", &b64id);
+
+    Str s = {0};
+    sa(&s, "#!/bin/sh\n");
+    sa(&s, "# Generated by tved exportsh from %s\n", label);
+    sa(&s, "# Runs the same ffmpeg commands and filter graphs as tved; tved is not needed.\n");
+    sa(&s, "set -eu\n\n");
+    sa(&s, "FFMPEG=\"${FFMPEG:-ffmpeg}\"\n");
+    sa(&s, "FFVER=$(\"$FFMPEG\" -hide_banner -version 2>/dev/null | sed -n '1s/.*version n\\{0,1\\}\\([0-9][0-9]*\\).*/\\1/p' | head -n 1)\n");
+    sa(&s, "if [ -n \"${FFVER:-}\" ] && [ \"$FFVER\" -ge 7 ]; then\n");
+    sa(&s, "    FILTEROPT='-/filter_complex'\nelse\n    FILTEROPT='-filter_complex_script'\nfi\n\n");
+    sa(&s, "TMP=$(mktemp -d \"${TMPDIR:-/tmp}/tved-export.XXXXXX\")\n");
+    sa(&s, "cleanup() {\n"
+            "    if [ \"${TVED_KEEP:-0}\" = \"1\" ]; then echo \"kept $TMP\";\n"
+            "    else rm -rf \"$TMP\"; fi\n"
+            "}\n"
+            "trap cleanup EXIT INT TERM HUP\n\n");
+    sa(&s, "decode_to() {\n"
+            "    if command -v base64 >/dev/null 2>&1; then base64 -d > \"$1\"\n"
+            "    else openssl base64 -d > \"$1\"; fi\n"
+            "}\n\n");
+    sa(&s, "mkdir -p \"$TMP/tved-export-files\"\n\n");
+    if (aux.s) sa(&s, "%s", aux.s);
+    sa(&s, "cd \"$TMP\"\n\n");
+
+    for (int k = 0; k < nch; k++) {
+        export_graph_block(&s, k, &graphs[k]);
+        sa(&s, "%s", cmds[k] ? cmds[k] : "");
+        sa(&s, "\n");
+    }
+    sa(&s, "cat > \"$TMP/concat.txt\" <<'TVED_CONCAT'\n");
+    for (int k = 0; k < nch; k++) sa(&s, "file 'part_%03d.mkv'\n", k + 1);
+    sa(&s, "TVED_CONCAT\n\n");
+    sa(&s, "\"$FFMPEG\" -y -hide_banner -loglevel error -nostdin -f concat -safe 0 -i \"$TMP/concat.txt\" -c:v copy");
+    if (o->no_audio) sa(&s, " -an ");
+    else sa(&s, " -c:a aac -b:a %s ", o->ab);
+    shq(&s, o->out);
+    sa(&s, "\nprintf 'wrote %%s\\n' ");
+    shq(&s, o->out);
+    sa(&s, "\n");
+
+    if (o->print_only || !strcmp(script_path, "-")) {
+        fputs(s.s, stdout);
+    } else {
+        if (!write_file(script_path, s.s)) {
+            rc = 1;
+        } else {
+            chmod(script_path, 0755);
+            printf("wrote %s (%d ffmpeg chunk command(s), %d embedded file(s))\n", script_path, nch, b64id - 1);
+            printf("run: %s\n", script_path);
+        }
+    }
+    sfree(&s);
+    sfree(&aux);
+
+done:
+    if (cwd[0]) chdir(cwd);
+    for (int k = 0; k < nch; k++) { sfree(&graphs[k]); free(cmds[k]); }
+    free(graphs); free(cmds); free(len); free(used); free(vis);
+    Str rm = {0};
+    sa(&rm, "rm -rf "); shq(&rm, stage); run(rm.s); sfree(&rm);
+    return rc;
+}
+
 /* ================================================================== .veg import
  * Reads a Vegas Pro project (reverse-engineered; best-effort) and turns it into a tved project.
  * This is the C port of the older Python importer. Used by `tved import`, `tved veginfo`, and
@@ -7394,14 +7646,16 @@ static void usage(void)
          "  tved timeline PROJECT [WIDTH]         draw the tracks as text\n"
          "  tved frame    PROJECT TIME OUT.png    render one frame (fast preview)\n"
          "  tved render   PROJECT -o OUT.mp4 [options]\n"
+         "  tved exportsh PROJECT [-o SCRIPT.sh] [--video OUT.mp4] [options]\n"
+         "                                              write a standalone shell script with the ffmpeg commands\n"
          "  tved edit     PROJECT [veg options]  VEGAS-style terminal timeline editor\n"
-         "  tved import   X.veg [veg options] [-o X.tved]   turn a Vegas project into a tved project\n"
-         "  tved veginfo  X.veg                         list a Vegas project's tracks, sources, effects\n"
+         "  tved import   X.veg|X.vf [veg options] [-o X.tved]   turn a Vegas project into a tved project\n"
+         "  tved veginfo  X.veg|X.vf                    list a Vegas project's tracks, sources, effects\n"
          "  tved relink   PROJECT [-o OUT] [--search DIR]  find missing media by filename\n"
          "  tved pack     PROJECT -o DIR [--search DIR]    copy media and write a portable project\n"
          "\n"
-         "PROJECT can also be a .veg file (render, check, frame and timeline import it on the fly).\n"
-         "Vegas import options (for import, render, frame, edit):\n"
+         "PROJECT can also be a .veg or .vf file (render, check, frame, timeline and exportsh import it on the fly).\n"
+         "Vegas import options (for import, render, frame, edit, exportsh):\n"
          "  --media-dir DIR            find the sources in DIR (by file name)\n"
          "  --media NAME=FILE          use FILE for the source called NAME\n"
          "  --all-media FILE           use FILE for every source\n"
@@ -7434,6 +7688,11 @@ static void usage(void)
          "  --no-audio          picture only\n"
          "  --keep              keep the per-chunk filter graphs and parts\n"
          "  --print             print the ffmpeg commands instead of running them\n"
+         "\n"
+         "exportsh options:\n"
+         "  -o FILE, --script FILE   shell script to write (default: PROJECT.sh; '-' = stdout)\n"
+         "  --video FILE             video file named inside the script (default: PROJECT.mp4)\n"
+         "  --print                  print the script to stdout instead of writing it\n"
          "\n"
          "project lines:\n"
          "  size WxH | fps N | rate HZ | font FILE | pitch resample|rubberband | background COLOR | length T\n"
@@ -8762,7 +9021,7 @@ static int ed_open(Ed *E, const char *file, int argc, char **argv, int from)
     memset(E, 0, sizeof *E);
     path_base(file, E->title, sizeof E->title);
     E->last_w = E->last_h = -1;
-    if (ends_with_ci(file, ".veg")) {
+    if (is_vegas_project(file)) {
         VegOpt VO;
         int a2 = pull_veg_opts(argc, argv, from, &VO);
         VO.quiet = 1;
@@ -9874,12 +10133,20 @@ int main(int argc, char **argv)
     int ok;
     char vegtmp[2300] = "";
     const char *music_opt = NULL;
+    int export_stdout = 0;
+    if (!strcmp(cmd, "exportsh"))
+        for (int i = 3; i < argc; i++) {
+            if ((!strcmp(argv[i], "-o") || !strcmp(argv[i], "--script")) && i + 1 < argc &&
+                !strcmp(argv[i + 1], "-")) export_stdout = 1;
+            else if (!strcmp(argv[i], "--print")) export_stdout = 1;
+        }
     for (int i = 3; i + 1 < argc; i++) if (!strcmp(argv[i], "--music")) { music_opt = argv[i + 1]; break; }
-    if (ends_with_ci(argv[2], ".veg")) {
+    if (is_vegas_project(argv[2])) {
         VegOpt VO;
         int from = !strcmp(cmd, "frame") ? 5 : 3;
         if (from > argc) from = argc;
         argc = pull_veg_opts(argc, argv, from, &VO);
+        VO.quiet = export_stdout;
         ok = load_veg_project(&P, argv[2], &VO, vegtmp, sizeof vegtmp);
         if (vegtmp[0]) unlink(vegtmp);
         if (!ok && !P.nc && !P.errors) return 1;
@@ -9923,6 +10190,41 @@ int main(int argc, char **argv)
         deep_check(&P, 0);
         if (P.errors) { fprintf(stderr, "tved: fix the errors above first (tved check shows everything)\n"); return 1; }
         return render(&P, &o);
+    }
+    if (!strcmp(cmd, "exportsh")) {
+        if (!ok) return 1;
+        const char *script = NULL, *video = NULL;
+        char **av = calloc((size_t)argc + 1, sizeof *av);
+        if (!av) return 1;
+        int ac = 0;
+        for (int i = 0; i < 3 && i < argc; i++) av[ac++] = argv[i];
+        for (int i = 3; i < argc; i++) {
+            if (!strcmp(argv[i], "-o") || !strcmp(argv[i], "--script")) {
+                if (i + 1 >= argc) { fprintf(stderr, "tved: %s needs a value\n", argv[i]); free(av); return 1; }
+                script = argv[++i];
+            } else if (!strcmp(argv[i], "--video") || !strcmp(argv[i], "--output")) {
+                if (i + 1 >= argc) { fprintf(stderr, "tved: %s needs a value\n", argv[i]); free(av); return 1; }
+                video = argv[++i];
+            } else av[ac++] = argv[i];
+        }
+        av[ac] = NULL;
+        Opt o;
+        if (!parse_opts(&o, &P, ac, av, 3)) { free(av); return 1; }
+        char stem[PATH_MAX], defscript[PATH_MAX], defvideo[PATH_MAX];
+        path_stem(argv[2], stem, sizeof stem);
+        if (!script) { snprintf(defscript, sizeof defscript, "%s.sh", stem); script = defscript; }
+        if (!video) { snprintf(defvideo, sizeof defvideo, "%s.mp4", stem); video = defvideo; }
+        o.out = video;
+        if (o.music && apply_music_paths(&P, o.music) < 0) { free(av); return 1; }
+        deep_check(&P, 0);
+        if (P.errors) {
+            fprintf(stderr, "tved: fix the errors above first (tved check shows everything)\n");
+            free(av);
+            return 1;
+        }
+        int rc = export_sh(&P, &o, script, argv[2]);
+        free(av);
+        return rc;
     }
     fprintf(stderr, "tved: unknown command '%s' (see `tved help`)\n", cmd);
     return 1;

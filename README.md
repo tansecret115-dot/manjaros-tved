@@ -166,13 +166,14 @@ Run `./tved help` for the full effect list and parameter layouts.
 | `tved timeline PROJECT [WIDTH]` | Draw the timeline as text. |
 | `tved frame PROJECT TIME OUT.png` | Render one frame. |
 | `tved render PROJECT -o OUT.mp4` | Render the project. |
+| `tved exportsh PROJECT [-o SCRIPT.sh]` | Write a standalone shell script with the ffmpeg commands. |
 | `tved edit PROJECT` | Open the terminal timeline editor. |
-| `tved import X.veg -o X.tved` | Convert a VEGAS project. |
-| `tved veginfo X.veg` | Inspect a VEGAS project's tracks, sources, and effects. |
+| `tved import X.veg\|X.vf -o X.tved` | Convert a VEGAS project. |
+| `tved veginfo X.veg\|X.vf` | Inspect a VEGAS project's tracks, sources, and effects. |
 | `tved relink PROJECT [-o OUT] [--search DIR]` | Find missing media by filename and rewrite paths. |
 | `tved pack PROJECT -o DIR [--search DIR]` | Copy media and write a portable project folder. |
 
-`PROJECT` can also be a `.veg` file for `render`, `check`, `frame`, and `timeline`; it is imported on the fly.
+`PROJECT` can also be a `.veg` or `.vf` file for `render`, `check`, `frame`, `timeline`, and `exportsh`; it is imported on the fly.
 
 `relink` searches the project folder, `$HOME`, mounted drives, and any `--search` folders by filename. `pack` relinks, copies every media file into `DIR/media/`, and writes a project beside it that uses relative paths.
 
@@ -213,6 +214,8 @@ tved import project.veg --media "Source Name=file.mp4" -o project.tved
 tved import project.veg -m1 first-video.mp4 -a1 first-audio.wav -o project.tved
 ```
 
+`.vf` files use the same Wave64 container and are accepted anywhere a `.veg` is accepted.
+
 Useful import options:
 
 - `--size WxH`, `--fps N`, `--ar HZ` — override project settings
@@ -247,6 +250,24 @@ Common options:
 - `--seek` — per-clip input seeking for media from all over a long file
 - `--music FILE` — replace all MP3/WAV music media with one file
 - `--no-audio`, `--keep`, `--print`
+
+## Exporting a standalone shell script
+
+`exportsh` writes a POSIX shell script containing the raw ffmpeg commands and filter graphs tved would use. The script does not call tved; it only needs `ffmpeg` (and `base64`, or `openssl` as a fallback, for embedded LUTs and warp maps).
+
+```sh
+./tved exportsh project.tved -o project.sh --video project.mp4
+./tved exportsh project.veg --all-media clip.mp4 -o project.sh --size 1280x720
+./project.sh
+```
+
+- `-o FILE` / `--script FILE` — script path; default is `PROJECT.sh`
+- `--video FILE` — video path written inside the script; default is `PROJECT.mp4`
+- `-o -` or `--print` — print the script instead of writing it
+- `FFMPEG=... ./project.sh` — use a different ffmpeg binary
+- `TVED_KEEP=1 ./project.sh` — keep the temporary filter/part directory
+
+Everything except the source media is embedded in the script. Use `--from`, `--to`, `--size`, `--chunk`, and the other render options as usual.
 
 ## How it works
 
