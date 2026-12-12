@@ -4538,6 +4538,15 @@ static void ofx_effect(VFx *v, const char *id, const char *preset, const OfxPara
         v->prm[6] = 1; v->prm[7] = 0; v->prm[8] = 0; v->prm[9] = 0;
         return;
     }
+    if (ci_contains(id, ":starburstvelvetmatter")) {
+        v->type = FXE_LENSFLARE;
+        v->prm[0] = v->prm[1] = v->prm[2] = 1;
+        v->prm[3] = 0.5; v->prm[4] = -0.5;
+        v->prm[7] = ofx_get(ps, np, "Strength", 0.5);
+        v->prm[9] = ofx_get(ps, np, "Radius", 0.5);
+        v->prm[8] = 1;
+        return;
+    }
     if (ci_contains(id, ":tvsimulator")) {
         v->type = FXE_TV;
         v->ip[0] = 0;
@@ -5030,6 +5039,15 @@ static void parse_vfx_one(const uint8_t *b, size_t bl, VFx *v)
         } else if (!strcmp(plug, "784ac605-39d0-4aa0-9cef-1bd943ba4442")) {
             v->type = FXE_FISHEYE;
             v->prm[0] = 0.6; v->prm[1] = 0.5; v->prm[2] = 0.5;
+        } else if (!strcmp(plug, "b78cbe2c-9292-4c7c-9682-5d8a71cc984b")) {
+            /* Legacy "Color" wrapper: use its RGB tint as a diagonal color grade. */
+            v->type = FXE_COLORCORR;
+            double rr = poff + 8 <= bl ? rdd(b + poff) : 1;
+            double gg = poff + 16 <= bl ? rdd(b + poff + 8) : 1;
+            double bb = poff + 24 <= bl ? rdd(b + poff + 16) : 1;
+            double mx = fmax(rr, fmax(gg, bb));
+            if (mx < 0.01) mx = 1;
+            v->mtx[0] = (float)(rr / mx); v->mtx[5] = (float)(gg / mx); v->mtx[10] = (float)(bb / mx);
         } else if (!strcmp(plug, "cc3eeb08-c381-4421-85df-4db84c10843d")) {
             v->type = FXE_GLOW;
             v->prm[0] = 0.08; v->prm[1] = 0.6; v->prm[2] = 0;
@@ -7380,7 +7398,7 @@ static int parse_opts(Opt *o, Project *P, int argc, char **argv, int i)
             if (sscanf(v, "%d%c%d", &w, &x, &h) != 3 || w < 16 || h < 16) goto bad;
             o->W = w & ~1; o->H = h & ~1; o->scale_given = 1;
         }
-        else if (!strcmp(a, "--music")) { NEEDV(); o->music = v; }
+        else if (!strcmp(a, "--music") || !strcmp(a, "--musicoverride")) { NEEDV(); o->music = v; }
         else if (!strcmp(a, "--preview")) preview = 1;
         else if (!strcmp(a, "--preset")) {
             NEEDV();
