@@ -259,6 +259,7 @@ Common options:
 ## Notes and limitations
 
 - VEGAS import is best-effort. Unsupported VEGAS or third-party plugins are reported and skipped.
+- Preset names are only labels. An effect called "Reset to None" is kept when its stored parameters still describe a real effect, as often happens in localized or backported projects.
 - Some NewBlue/third-party looks are approximated by preset name because their original engines are not available.
 - Complex effect chains, especially per-pixel warps and blurs, can render slowly at high resolution.
 - `pitch rubberband` requires ffmpeg's rubberband filter; keyframed `pitchkey` also requires it for smooth updates.

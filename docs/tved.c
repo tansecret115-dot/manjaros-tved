@@ -5440,9 +5440,9 @@ static void parse_vfx_one(const uint8_t *b, size_t bl, VFx *v)
     if (!isfinite(v->amount)) v->amount = 1;
     if (v->amount < 0) v->amount = 0;
     if (v->amount > 1) v->amount = 1;
-    /* "Reset to None" is just a preset name in some projects; TV Simulator's
-     * stored parameters can still hold a real Line Sync value (commonly 0.75). */
-    if (ci_contains(v->preset, "reset to none") && strcmp(v->plugin, FX_TV)) v->type = VFX_NOOP;
+    /* "Reset to None" is only a preset label; the stored parameters are the real
+     * effect state and may still describe an active effect (localized/backported projects). */
+    if (ci_contains(v->preset, "reset to none") && v->type == VFX_UNKNOWN) v->type = VFX_NOOP;
     for (int i = 0; i < 24; i++) if (!isfinite(v->prm[i]) || fabs(v->prm[i]) < 1e-12) v->prm[i] = 0;
     for (int i = 0; i < 12; i++) if (!isfinite(v->mtx[i]) || fabs(v->mtx[i]) < 1e-12) v->mtx[i] = 0;
     for (int i = 0; i < v->nstops; i++) {
