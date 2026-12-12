@@ -5440,7 +5440,9 @@ static void parse_vfx_one(const uint8_t *b, size_t bl, VFx *v)
     if (!isfinite(v->amount)) v->amount = 1;
     if (v->amount < 0) v->amount = 0;
     if (v->amount > 1) v->amount = 1;
-    if (ci_contains(v->preset, "reset to none")) v->type = VFX_NOOP;
+    /* "Reset to None" is just a preset name in some projects; TV Simulator's
+     * stored parameters can still hold a real Line Sync value (commonly 0.75). */
+    if (ci_contains(v->preset, "reset to none") && strcmp(v->plugin, FX_TV)) v->type = VFX_NOOP;
     for (int i = 0; i < 24; i++) if (!isfinite(v->prm[i]) || fabs(v->prm[i]) < 1e-12) v->prm[i] = 0;
     for (int i = 0; i < 12; i++) if (!isfinite(v->mtx[i]) || fabs(v->mtx[i]) < 1e-12) v->mtx[i] = 0;
     for (int i = 0; i < v->nstops; i++) {
@@ -6153,6 +6155,12 @@ static void count_add(Count **c, int *n, const char *key)
     (*c)[(*n)++].n = 1;
 }
 
+static const char *vfx_done_name(const VFx *f)
+{
+    if (f->type == FXE_TV) return "TV Simulator";
+    return f->name[0] ? f->name : f->plugin;
+}
+
 static const char *vfx_type_name(int t)
 {
     switch (t) {
@@ -6854,7 +6862,7 @@ static char *veg_to_tved(const char *vegfile, VegOpt *O)
         if (!O->no_fx) {
             for (int k = 0; k < e->nfx; k++) {
                 VFx *f = &e->fx[k];
-                if (f->type >= 0) { emit_vfx(&fxo, f); count_add(&fxdone, &nfd, f->name[0] ? f->name : f->plugin); }
+                if (f->type >= 0) { emit_vfx(&fxo, f); count_add(&fxdone, &nfd, vfx_done_name(f)); }
                 else if (f->type == VFX_UNKNOWN) {
                     char key[300];
                     snprintf(key, sizeof key, "'%s' (%.8s)", f->preset, f->plugin);
@@ -6864,7 +6872,7 @@ static char *veg_to_tved(const char *vegfile, VegOpt *O)
             if (e->track >= 0 && e->track < 512 && !e->trackfx_done)
                 for (int k = 0; k < V.ntfx[e->track]; k++) {
                     VFx *f = &V.tfx[e->track][k];
-                    if (f->type >= 0) { emit_vfx(&fxo, f); count_add(&fxdone, &nfd, f->name[0] ? f->name : f->plugin); }
+                    if (f->type >= 0) { emit_vfx(&fxo, f); count_add(&fxdone, &nfd, vfx_done_name(f)); }
                     else if (f->type == VFX_UNKNOWN) {
                         char key[300];
                         snprintf(key, sizeof key, "'%s' (%.8s)", f->preset, f->plugin);
