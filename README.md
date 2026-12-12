@@ -219,6 +219,7 @@ Useful import options:
 - `--limit SEC` — import only the first part of the timeline
 - `--src-offset SEC` — shift source in-points
 - `--skip-audio NAME` — leave out one source's audio
+- `--fx-report FILE` — write a detailed Markdown report of suppressed/no-op and unsupported effects, with track, time, preset, plugin, and reason
 - `--musicoverride FILE` — required (no default); use this music file instead of the project's music/audio-only sources
 - `--no-speed`, `--no-cutoff`, `--no-pancrop`, `--no-track-shadow`, `--no-generators`, `--no-fx`, `--no-video`
 - `--enable-extra-keyframes` — split imported animated OFX effects into short interpolated segments (linear/Gaussian blur, HSL, spherize, radial blur, invert, brightness/contrast, black & white)

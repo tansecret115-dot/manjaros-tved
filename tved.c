@@ -4063,6 +4063,7 @@ typedef struct { char id[200], preset[256]; int np; OfxParam ps[48]; } VfxAnim;
  * reader share these numbers. */
 typedef struct {
     int type;
+    int orig_type;                   /* parsed kind before a neutral no-op */
     char plugin[40];                 /* GUID */
     char preset[256];                /* preset name / OFX id */
     char name[256];                  /* printable name */
@@ -4242,6 +4243,7 @@ static void rstrip_ws(char *s)
 static void vfx_defaults(VFx *v)
 {
     memset(v, 0, sizeof *v);
+    v->orig_type = VFX_UNKNOWN;
     v->amount = 1; v->sat = 1; v->lum = 1;
 }
 
@@ -4408,6 +4410,7 @@ static void lab_or_blur_ofx(VFx *v, const char *id, const OfxParam *ps, int np)
         vfx_capture_key(v, VKF_P0, ofx_find(ps, np, "Amount"));
         vfx_capture_key(v, VKF_P3, ofx_find(ps, np, "ScalingHorizontal"));
         vfx_capture_key(v, VKF_P4, ofx_find(ps, np, "ScalingVertical"));
+        v->orig_type = VFX_SPHERIZE;
         if (v->prm[0] == 0) v->type = VFX_NOOP;
     } else if (ci_contains(id, ":gaussianblur")) {
         v->type = VFX_GAUSSBLUR;
@@ -4415,6 +4418,7 @@ static void lab_or_blur_ofx(VFx *v, const char *id, const OfxParam *ps, int np)
         v->prm[1] = ofx_get(ps, np, "VerticalRange", 0);
         vfx_capture_key(v, VKF_AMOUNT, ofx_find(ps, np, "HorizontalRange"));
         vfx_capture_key(v, VKF_AMOUNT1, ofx_find(ps, np, "VerticalRange"));
+        v->orig_type = VFX_GAUSSBLUR;
         if (v->amount <= 0 && v->prm[1] <= 0) v->type = VFX_NOOP;
     }
 }
@@ -4461,6 +4465,7 @@ static void ofx_effect(VFx *v, const char *id, const char *preset, const OfxPara
         v->prm[4] = ofx_get(ps, np, "Gamma", 1);
         if (v->prm[1] - v->prm[0] < 1e-5) v->prm[1] = v->prm[0] + 1e-5;
         if (v->prm[4] < 0.01) v->prm[4] = 0.01;
+        v->orig_type = FXE_LEVELS;
         if (fabs(v->prm[0]) < 1e-9 && fabs(v->prm[1] - 1) < 1e-9 &&
             fabs(v->prm[2]) < 1e-9 && fabs(v->prm[3] - 1) < 1e-9 &&
             fabs(v->prm[4] - 1) < 1e-9) v->type = VFX_NOOP;
@@ -4498,6 +4503,7 @@ static void ofx_effect(VFx *v, const char *id, const char *preset, const OfxPara
         for (int k = 0; k < 3; k++) v->prm[3 + k] = c && k < c->nv ? c->v[k] : 1;
         v->prm[6] = ofx_get(ps, np, "GlowAmount", 0);
         int emboss = ofx_get(ps, np, "Emboss", 0) != 0;
+        v->orig_type = FXE_LAYERDIM;
         if (v->ip[0] == 0 && !v->ip[1] && !emboss) v->type = VFX_NOOP;
         return;
     }
@@ -4514,6 +4520,7 @@ static void ofx_effect(VFx *v, const char *id, const char *preset, const OfxPara
         v->hue = 0;
         v->sat = ofx_get(ps, np, "Saturation", ofx_get(ps, np, "Amount", 1));
         v->lum = 1;
+        v->orig_type = VFX_HSL;
         if (fabs(v->sat - 1) < 1e-6) v->type = VFX_NOOP;
         return;
     }
@@ -4559,6 +4566,7 @@ static void ofx_effect(VFx *v, const char *id, const char *preset, const OfxPara
         v->ip[0] = ofx_get(ps, np, "Monochromatic", 0) != 0;
         v->ip[1] = ofx_get(ps, np, "GaussianNoise", 0) != 0;
         v->ip[2] = ofx_get(ps, np, "Animate", 1) != 0;
+        v->orig_type = FXE_ADDNOISE;
         if (v->prm[0] <= 0.0001) v->type = VFX_NOOP;
         return;
     }
@@ -4569,6 +4577,7 @@ static void ofx_effect(VFx *v, const char *id, const char *preset, const OfxPara
         v->prm[1] = c && c->nv >= 2 ? c->v[0] : 0.5;
         v->prm[2] = c && c->nv >= 2 ? 1.0 - c->v[1] : 0.5;
         v->ip[0] = (int)ofx_get(ps, np, "Type", 0);
+        v->orig_type = FXE_RADIALPIXELATE;
         if (v->prm[0] <= 0.0001) v->type = VFX_NOOP;
         return;
     }
@@ -4626,6 +4635,7 @@ static void ofx_effect(VFx *v, const char *id, const char *preset, const OfxPara
         v->prm[4] = loc && loc->nv >= 2 ? 1.0 - loc->v[1] : 0.5;
         v->prm[5] = ofx_get(ps, np, "Angle", 0);
         v->prm[6] = ofx_get(ps, np, "Opacity", 1);
+        v->orig_type = FXE_CROP;
         if (v->prm[1] >= 0.999 && v->prm[2] >= 0.999 && v->prm[6] >= 0.999) v->type = VFX_NOOP;
         return;
     }
@@ -4644,6 +4654,7 @@ static void ofx_effect(VFx *v, const char *id, const char *preset, const OfxPara
     }
     if (ci_contains(id, "betafx")) {
         /* Third-party custom OpenCL kernel: nothing generic we can reproduce. */
+        v->orig_type = VFX_UNKNOWN;
         v->type = VFX_NOOP;
         return;
     }
@@ -4660,6 +4671,7 @@ static void ofx_effect(VFx *v, const char *id, const char *preset, const OfxPara
         vfx_capture_key(v, VKF_HUE, ofx_find(ps, np, "AddToHue"));
         vfx_capture_key(v, VKF_SAT, ofx_find(ps, np, "Saturation"));
         vfx_capture_key(v, VKF_LUM, ofx_find(ps, np, "Luminance"));
+        v->orig_type = VFX_HSL;
         if (fabs(v->hue) < 1e-9 && fabs(v->sat - 1) < 1e-9 && fabs(v->lum - 1) < 1e-9) v->type = VFX_NOOP;
     } else if (ci_contains(id, ":invert")) {
         v->type = VFX_INVERT;
@@ -4698,6 +4710,7 @@ static void ofx_effect(VFx *v, const char *id, const char *preset, const OfxPara
             v->prm[3] = ofx_get(ps, np, "BlendingStrength", 0);
             v->prm[4] = ofx_get(ps, np, "BlendingFalloff", 0);
             v->amount = fmin(1.0, 1.475 * v->prm[3]);
+            v->orig_type = VFX_SEPIA;
             if (v->prm[3] <= 0) v->type = VFX_NOOP;
         }
     } else if (ci_contains(id, ":brightnessandcontrast") || ci_contains(id, ":brightnesscontrast")) {
@@ -4739,9 +4752,11 @@ static void ofx_effect(VFx *v, const char *id, const char *preset, const OfxPara
         v->ip[0] = 1;
         v->prm[0] = hx > 0 ? ceil(1.0 / (1.0 - hx) - 1e-9) : 1.0;
         v->prm[1] = vy > 0 ? ceil(1.0 / (1.0 - vy) - 1e-9) : 1.0;
+        v->orig_type = FXE_PIXELATE;
         if (v->prm[0] <= 1.0 && v->prm[1] <= 1.0) v->type = VFX_NOOP;
     } else if (ci_contains(id, ":colorcurves")) {
         const OfxParam *prop = ofx_find(ps, np, "Property");
+        v->orig_type = FXE_CURVES;
         v->type = !prop ? VFX_NOOP : colorcurves_blob(prop, v) ? FXE_CURVES : VFX_UNKNOWN;
     } else if (ci_contains(id, ":timecode")) {
         v->type = FXE_TIMECODE;
@@ -4764,6 +4779,7 @@ static void ofx_effect(VFx *v, const char *id, const char *preset, const OfxPara
         if (q[9] >= 360) q[9] = 1000;
         int noop = fabs(q[0]) < 1e-6 && fabs(q[1] - 1) < 1e-6 && fabs(q[2] - 1) < 1e-6 &&
                    fabs(q[3] - 1) < 1e-6 && fabs(q[4]) < 1e-6;
+        v->orig_type = VFX_SECCC;
         v->type = noop ? VFX_NOOP : VFX_SECCC;
     } else if (ci_contains(id, ":cookiecutter")) {
         double *q = v->prm;
@@ -4778,6 +4794,7 @@ static void ofx_effect(VFx *v, const char *id, const char *preset, const OfxPara
         v->type = VFX_COOKIE;
     } else if (ci_contains(id, ":colorcorrector") && !ci_contains(id, "secondary")) {
         double sat = ofx_get(ps, np, "Saturation", 1), gain = ofx_get(ps, np, "Gain", 1), off = ofx_get(ps, np, "Offset", 0);
+        v->orig_type = VFX_COLORCORR;
         v->type = fabs(sat - 1) < 1e-6 && fabs(gain - 1) < 1e-6 && fabs(off) < 1e-6 ? VFX_NOOP : VFX_COLORCORR;
         static const double L[3] = { 0.299, 0.587, 0.114 };
         for (int i = 0; i < 3; i++) {
@@ -4786,6 +4803,7 @@ static void ofx_effect(VFx *v, const char *id, const char *preset, const OfxPara
         }
     } else if (ci_contains(id, ":colorbalance")) {
         double r = ofx_get(ps, np, "Red", 0), g = ofx_get(ps, np, "Green", 0), bb = ofx_get(ps, np, "Blue", 0);
+        v->orig_type = VFX_COLORCORR;
         v->type = fabs(r) + fabs(g) + fabs(bb) < 1e-6 ? VFX_NOOP : VFX_COLORCORR;
         for (int i = 0; i < 12; i++) v->mtx[i] = i % 5 == 0 ? 1.0f : 0.0f;
         v->mtx[3] = (float)(r * 0.5); v->mtx[7] = (float)(g * 0.5); v->mtx[11] = (float)(bb * 0.5);
@@ -5132,6 +5150,7 @@ static void parse_vfx_one(const uint8_t *b, size_t bl, VFx *v)
                 if (q[9] >= 360) q[9] = 1000;
                 int noop = fabs(q[0]) < 1e-6 && fabs(q[1] - 1) < 1e-6 && fabs(q[2] - 1) < 1e-6 &&
                            fabs(q[3] - 1) < 1e-6 && fabs(q[4]) < 1e-6;
+                v->orig_type = VFX_SECCC;
                 v->type = noop ? VFX_NOOP : VFX_SECCC;
             }
         } else if (!strcmp(plug, FX_MIRROR_DXT)) {
@@ -5169,6 +5188,7 @@ static void parse_vfx_one(const uint8_t *b, size_t bl, VFx *v)
             v->hue = mem_find(b, bl, (const uint8_t *)"Invert Color", 12) ? 0.5 : 0;
             v->sat = 1;
             v->lum = 1;
+            v->orig_type = FXE_HSL;
             if (v->hue == 0) v->type = VFX_NOOP;
         } else if (!strcmp(plug, "65d82d1b-0629-4a62-8eb5-bbea16d56fb2")) {
             /* NewBlue FE Film Camera: Train Ride */
@@ -5327,6 +5347,7 @@ static void parse_vfx_one(const uint8_t *b, size_t bl, VFx *v)
             if (pp && pl >= 32) {
                 double h = rdd(pp), vv = rdd(pp + 24);
                 if (h >= 0 && h <= 10 && vv >= 0 && vv <= 10) {
+                    v->orig_type = VFX_GAUSSBLUR;
                     v->type = h > 0 || vv > 0 ? VFX_GAUSSBLUR : VFX_NOOP;
                     v->amount = h; v->prm[1] = vv;
                 }
@@ -5354,6 +5375,7 @@ static void parse_vfx_one(const uint8_t *b, size_t bl, VFx *v)
                     v->prm[k] = x;
                 }
                 if (ok) {
+                    v->orig_type = deform ? VFX_DEFORM : swirl ? VFX_SWIRL : VFX_WAVE;
                     v->type = deform ? VFX_DEFORM : swirl ? VFX_SWIRL : VFX_WAVE;
                     int zero = 1;
                     if (deform) { if (v->prm[0] == 0) zero = 1; else for (int k = 4; k < 14; k++) if (v->prm[k] != 0) zero = 0; }
@@ -5369,6 +5391,7 @@ static void parse_vfx_one(const uint8_t *b, size_t bl, VFx *v)
             if (pp && pl >= 40) {
                 double a = rdd(pp), cx = rdd(pp + 8), cy = rdd(pp + 16), sx = rdd(pp + 24), sy = rdd(pp + 32);
                 if (a >= -10 && a <= 10 && fabs(cx) < 100 && fabs(cy) < 100 && fabs(sx) < 100 && fabs(sy) < 100) {
+                    v->orig_type = VFX_PINCH;
                     v->type = a == 0 ? VFX_NOOP : VFX_PINCH;
                     v->prm[0] = a; v->prm[1] = 0.5 + 0.5 * cx; v->prm[2] = 0.5 - 0.5 * cy;
                     v->prm[3] = sx; v->prm[4] = sy;
@@ -5382,6 +5405,7 @@ static void parse_vfx_one(const uint8_t *b, size_t bl, VFx *v)
                 double h = rdd(pp), sa = rdd(pp + 8), lu = rdd(pp + 16);
                 if (h > -100 && h < 100 && sa >= 0 && sa < 100 && lu >= 0 && lu < 100) {
                     v->type = VFX_HSL; v->hue = h; v->sat = sa; v->lum = lu;
+                    v->orig_type = VFX_HSL;
                     if (fabs(h) < 1e-9 && fabs(sa - 1) < 1e-9 && fabs(lu - 1) < 1e-9) v->type = VFX_NOOP;
                 }
             }
@@ -5442,7 +5466,10 @@ static void parse_vfx_one(const uint8_t *b, size_t bl, VFx *v)
     if (v->amount > 1) v->amount = 1;
     /* "Reset to None" is only a preset label; the stored parameters are the real
      * effect state and may still describe an active effect (localized/backported projects). */
-    if (ci_contains(v->preset, "reset to none") && v->type == VFX_UNKNOWN) v->type = VFX_NOOP;
+    if (ci_contains(v->preset, "reset to none") && v->type == VFX_UNKNOWN) {
+        v->orig_type = VFX_UNKNOWN;
+        v->type = VFX_NOOP;
+    }
     for (int i = 0; i < 24; i++) if (!isfinite(v->prm[i]) || fabs(v->prm[i]) < 1e-12) v->prm[i] = 0;
     for (int i = 0; i < 12; i++) if (!isfinite(v->mtx[i]) || fabs(v->mtx[i]) < 1e-12) v->mtx[i] = 0;
     for (int i = 0; i < v->nstops; i++) {
@@ -5996,7 +6023,7 @@ static int load_veg(Veg *V, const char *file, double tu)
 /* ------------------------------------------------------------ veg -> tved */
 
 typedef struct {
-    const char *media_dir, *all_media, *font, *coord, *music, *music_override;
+    const char *media_dir, *all_media, *font, *coord, *music, *music_override, *fx_report;
     char *media_over[64]; int nmedia_over;
     char *skip_audio[64]; int nskip;
     char *repl_m[64], *repl_a[64];          /* -m1 .. -m64, -a1 .. */
@@ -6146,7 +6173,7 @@ static const char *media_name_for(char (**paths)[2048], char (**names)[128], int
     return (*names)[(*nm)++];
 }
 
-typedef struct { char key[300]; int n; } Count;
+typedef struct { char key[512]; int n; } Count;
 static void count_add(Count **c, int *n, const char *key)
 {
     for (int i = 0; i < *n; i++) if (!strcmp((*c)[i].key, key)) { (*c)[i].n++; return; }
@@ -6155,9 +6182,14 @@ static void count_add(Count **c, int *n, const char *key)
     (*c)[(*n)++].n = 1;
 }
 
+static const char *vfx_type_name(int t);
+
 static const char *vfx_done_name(const VFx *f)
 {
-    if (f->type == FXE_TV) return "TV Simulator";
+    if (ci_contains(f->preset, "reset to none")) {
+        const char *type = vfx_type_name(f->type);
+        if (strcmp(type, "effect")) return type;
+    }
     return f->name[0] ? f->name : f->plugin;
 }
 
@@ -6220,6 +6252,57 @@ static const char *vfx_type_name(int t)
     case FXE_UNSHARP: return "Unsharp Mask";
     default: return "effect";
     }
+}
+
+static const char *vfx_display_type(const VFx *f)
+{
+    if (f->type == VFX_UNKNOWN) return "Unsupported effect";
+    if (f->type == VFX_NOOP) {
+        if (f->orig_type >= 0) return vfx_type_name(f->orig_type);
+        return "Unsupported effect";
+    }
+    return vfx_type_name(f->type);
+}
+
+static const char *vfx_noop_reason(const VFx *f)
+{
+    if (f->orig_type == VFX_UNKNOWN) return "unsupported plugin / reset slot";
+    if (ci_contains(f->preset, "reset to none")) return "neutral settings (Reset to None)";
+    return "neutral settings";
+}
+
+static void vfx_noop_key(const VFx *f, char *out, size_t n)
+{
+    const char *type = f->orig_type >= 0 ? vfx_type_name(f->orig_type) : "Unsupported effect";
+    snprintf(out, n, "%s '%s' [%s] - %s", type,
+             f->preset[0] ? f->preset : "(default)", f->plugin, vfx_noop_reason(f));
+}
+
+static void report_md_text(Str *b, const char *s)
+{
+    for (; *s; s++) {
+        if (*s == '|' || *s == '\\') sa(b, "\\%c", *s);
+        else if (*s == '\n' || *s == '\r' || *s == '\t') sa(b, " ");
+        else sa(b, "%c", *s);
+    }
+}
+
+static void report_effect_row(Str *b, const VFx *f, double t, int track,
+                              const char *kind, const char *reason)
+{
+    const char *type = vfx_display_type(f);
+    sa(b, "| %s | %d | %.3f | ", kind, track + 1, t);
+    report_md_text(b, type); sa(b, " | ");
+    report_md_text(b, f->preset[0] ? f->preset : "(default)"); sa(b, " | ");
+    report_md_text(b, f->plugin); sa(b, " | ");
+    report_md_text(b, reason); sa(b, " |\n");
+}
+
+static int count_total(const Count *c, int n)
+{
+    int total = 0;
+    for (int i = 0; i < n; i++) total += c[i].n;
+    return total;
 }
 
 /* Serialize one VFx as a tved fx="name:numbers" option. */
@@ -6846,7 +6929,8 @@ static char *veg_to_tved(const char *vegfile, VegOpt *O)
     char (*mpaths)[2048] = NULL, (*mnames)[128] = NULL;
     int nm = 0;
     Str lines = {0}, alines = {0};
-    Count *fxdone = NULL, *fxskip = NULL; int nfd = 0, nfs = 0;
+    Count *fxdone = NULL, *fxskip = NULL, *fxnoop = NULL; int nfd = 0, nfs = 0, nfnoop = 0;
+    Str noop_rows = {0}, skip_rows = {0};
 
     for (int i = 0; i < nv; i++) {
         VEv *e = vids[i];
@@ -6863,20 +6947,32 @@ static char *veg_to_tved(const char *vegfile, VegOpt *O)
             for (int k = 0; k < e->nfx; k++) {
                 VFx *f = &e->fx[k];
                 if (f->type >= 0) { emit_vfx(&fxo, f); count_add(&fxdone, &nfd, vfx_done_name(f)); }
-                else if (f->type == VFX_UNKNOWN) {
+                else if (f->type == VFX_NOOP) {
+                    char key[512];
+                    vfx_noop_key(f, key, sizeof key);
+                    count_add(&fxnoop, &nfnoop, key);
+                    if (O->fx_report) report_effect_row(&noop_rows, f, e->start, e->track, "no-op", vfx_noop_reason(f));
+                } else if (f->type == VFX_UNKNOWN) {
                     char key[300];
                     snprintf(key, sizeof key, "'%s' (%.8s)", f->preset, f->plugin);
                     count_add(&fxskip, &nfs, key);
+                    if (O->fx_report) report_effect_row(&skip_rows, f, e->start, e->track, "unsupported", "plugin is not implemented");
                 }
             }
             if (e->track >= 0 && e->track < 512 && !e->trackfx_done)
                 for (int k = 0; k < V.ntfx[e->track]; k++) {
                     VFx *f = &V.tfx[e->track][k];
                     if (f->type >= 0) { emit_vfx(&fxo, f); count_add(&fxdone, &nfd, vfx_done_name(f)); }
-                    else if (f->type == VFX_UNKNOWN) {
+                    else if (f->type == VFX_NOOP) {
+                        char key[512];
+                        vfx_noop_key(f, key, sizeof key);
+                        count_add(&fxnoop, &nfnoop, key);
+                        if (O->fx_report) report_effect_row(&noop_rows, f, e->start, e->track, "no-op", vfx_noop_reason(f));
+                    } else if (f->type == VFX_UNKNOWN) {
                         char key[300];
                         snprintf(key, sizeof key, "'%s' (%.8s)", f->preset, f->plugin);
                         count_add(&fxskip, &nfs, key);
+                        if (O->fx_report) report_effect_row(&skip_rows, f, e->start, e->track, "unsupported", "plugin is not implemented");
                     }
                 }
         }
@@ -7029,18 +7125,52 @@ static char *veg_to_tved(const char *vegfile, VegOpt *O)
         printf("%s: %dx%d, %g fps, %.3f s, %d video + %d audio clips\n", vb ? vb + 1 : vegfile, W, H, fps, total, nv, na);
         if (listing.s) printf("sources:\n%s", listing.s);
         for (int i = 0; i < nfd; i++) printf("Vegas effects copied: %s on %d clip(s)\n", fxdone[i].key, fxdone[i].n);
-        for (int i = 0; i < nfs; i++) printf("Vegas effects NOT copied yet: %s on %d clip(s)\n", fxskip[i].key, fxskip[i].n);
+        if (nfnoop) {
+            printf("Vegas effects suppressed (no visible change): %d effect(s)\n", count_total(fxnoop, nfnoop));
+            for (int i = 0; i < nfnoop; i++) printf("  %s on %d clip(s)\n", fxnoop[i].key, fxnoop[i].n);
+        }
+        if (nfs) {
+            printf("Vegas effects NOT copied yet: %d effect(s)\n", count_total(fxskip, nfs));
+            for (int i = 0; i < nfs; i++) printf("  %s on %d clip(s)\n", fxskip[i].key, fxskip[i].n);
+        }
         if (nsk) {
             printf("not rebuilt (no media file / generator):");
             for (int i = 0; i < nsk; i++) printf(" %s x%d%s", skipped[i].key, skipped[i].n, i + 1 < nsk ? "," : "");
             printf("\n");
         }
     }
+    if (O->fx_report) {
+        Str rep = {0};
+        const char *vb = strrchr(vegfile, '/');
+        sa(&rep, "# VEGAS import effect report\n\n");
+        sa(&rep, "- Project: `%s`\n", vb ? vb + 1 : vegfile);
+        sa(&rep, "- Format: %dx%d, %g fps, %.3f s\n", W, H, fps, total);
+        sa(&rep, "- Copied effects: %d application(s)\n", count_total(fxdone, nfd));
+        sa(&rep, "- Suppressed/no-op effects: %d application(s)\n", count_total(fxnoop, nfnoop));
+        sa(&rep, "- Unsupported effects: %d application(s)\n\n", count_total(fxskip, nfs));
+        sa(&rep, "## Suppressed / no-op effects\n\n");
+        if (nfnoop) {
+            sa(&rep, "| Kind | Track | Time (s) | Effect | Preset | Plugin | Reason |\n");
+            sa(&rep, "|---|---:|---:|---|---|---|---|\n%s\n", noop_rows.s ? noop_rows.s : "");
+        } else sa(&rep, "None.\n\n");
+        sa(&rep, "## Unsupported effects\n\n");
+        if (nfs) {
+            sa(&rep, "| Kind | Track | Time (s) | Effect | Preset | Plugin | Reason |\n");
+            sa(&rep, "|---|---:|---:|---|---|---|---|\n%s\n", skip_rows.s ? skip_rows.s : "");
+        } else sa(&rep, "None.\n");
+        char rp[2100];
+        abs_path(O->fx_report, rp, sizeof rp);
+        if (write_file(rp, rep.s)) {
+            if (!O->quiet) printf("wrote FX report to %s\n", rp);
+        } else fprintf(stderr, "tved: could not write FX report to %s\n", rp);
+        sfree(&rep);
+    }
     for (int i = 0; i < nsplit; i++) { free(split_alloc[i]->fx); if (split_alloc[i]->split_pc) free(split_alloc[i]->pc); free(split_alloc[i]); }
     free(split_alloc);
     free(vids);
     if (orig_vids != vids) free(orig_vids);
-    free(auds); free(mpaths); free(mnames); free(skipped); free(fxdone); free(fxskip);
+    free(auds); free(mpaths); free(mnames); free(skipped); free(fxdone); free(fxskip); free(fxnoop);
+    sfree(&noop_rows); sfree(&skip_rows);
     free(music_media); free(used_v); free(used_a);
     sfree(&lines); sfree(&alines); sfree(&listing);
     return out.s;
@@ -7069,6 +7199,7 @@ static int pull_veg_opts(int argc, char **argv, int from, VegOpt *O)
         else if (!strcmp(a, "--all-media")) { TAKE(); O->all_media = argv[i]; }
         else if (!strcmp(a, "--musicoverride")) { TAKE(); O->music_override = argv[i]; }
         else if (!strcmp(a, "--music")) { TAKE(); O->music = argv[i]; }
+        else if (!strcmp(a, "--fx-report")) { TAKE(); O->fx_report = argv[i]; }
         else if (!strcmp(a, "--font")) { TAKE(); O->font = argv[i]; }
         else if (!strcmp(a, "--coord")) { TAKE(); O->coord = argv[i]; }
         else if (!strcmp(a, "--size")) { TAKE(); if (sscanf(argv[i], "%dx%d", &O->size_w, &O->size_h) != 2) { fprintf(stderr, "tved: --size WxH\n"); exit(1); } O->size_w &= ~1; O->size_h &= ~1; }
@@ -7186,12 +7317,13 @@ static int veg_info(const char *file, double tu)
         printf("  clip effects:\n");
         for (int i = 0; i < V.nev; i++)
             for (int k = 0; k < V.ev[i].nfx; k++)
-                printf("    track %d at %.3f s: %s '%s'\n", V.ev[i].track + 1, V.ev[i].start,
-                       vfx_type_name(V.ev[i].fx[k].type),
+                printf("    track %d at %.3f s: %s%s '%s'\n", V.ev[i].track + 1, V.ev[i].start,
+                       vfx_display_type(&V.ev[i].fx[k]), V.ev[i].fx[k].type == VFX_NOOP ? " (no-op)" : "",
                        V.ev[i].fx[k].name[0] ? V.ev[i].fx[k].name : V.ev[i].fx[k].plugin);
         for (int t = 0; t < 512; t++)
             for (int k = 0; k < V.ntfx[t]; k++)
-                printf("    track %d (track FX): %s '%s'\n", t + 1, vfx_type_name(V.tfx[t][k].type),
+                printf("    track %d (track FX): %s%s '%s'\n", t + 1,
+                       vfx_display_type(&V.tfx[t][k]), V.tfx[t][k].type == VFX_NOOP ? " (no-op)" : "",
                        V.tfx[t][k].name[0] ? V.tfx[t][k].name : V.tfx[t][k].plugin);
     }
     return 0;
@@ -7273,6 +7405,7 @@ static void usage(void)
          "  --media-dir DIR            find the sources in DIR (by file name)\n"
          "  --media NAME=FILE          use FILE for the source called NAME\n"
          "  --all-media FILE           use FILE for every source\n"
+         "  --fx-report FILE           write a detailed report of suppressed/no-op and unsupported effects\n"
          "  --musicoverride FILE       required (no default): replace music sources with FILE\n"
          "  --music (path to audio/video here)   replace MP3/WAV music sources (optional; also works on .tved render/frame)\n"
          "  -m1 FILE -m2 ...           replace the 1st, 2nd... video source (numbered by first use)\n"
