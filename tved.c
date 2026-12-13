@@ -3956,7 +3956,8 @@ static void video_args(Str *c, const Opt *o)
 /* ------------------------------------------------------------- VST bridge */
 
 typedef struct {
-    char path[PATH_MAX];
+    char path[PATH_MAX];                 /* bundle path for VST3, DLL path for VST2 */
+    char binpath[PATH_MAX];              /* VST3 module binary inside the bundle */
     char name[256];
     char product[256];
     char vendor[256];
@@ -4022,6 +4023,52 @@ static int vst_host_path(int bits, char *out, size_t n)
     return access(out, X_OK) == 0;
 }
 
+static int vst3_host_path(char *out, size_t n)
+{
+    const char *env = getenv("TVED_VST3HOST");
+    if (env && *env) { snprintf(out, n, "%s", env); return 1; }
+    char exe[PATH_MAX];
+    ssize_t k = readlink("/proc/self/exe", exe, sizeof exe - 1);
+    if (k > 0) {
+        exe[k] = 0;
+        char *slash = strrchr(exe, '/');
+        if (slash) {
+            *slash = 0;
+            snprintf(out, n, "%s/vst3host64.exe", exe);
+            if (access(out, X_OK) == 0) return 1;
+        }
+    }
+    snprintf(out, n, "./vst3host64.exe");
+    if (access(out, X_OK) == 0) return 1;
+    snprintf(out, n, "/home/beebo/tved/vst3host64.exe");
+    return access(out, X_OK) == 0;
+}
+
+static int vst3_binary_path(const char *path, char *out, size_t n)
+{
+    struct stat st;
+    if (stat(path, &st) == 0 && S_ISREG(st.st_mode)) {
+        snprintf(out, n, "%s", path);
+        return 1;
+    }
+    static const char *arch[] = { "x86_64-win", "i386-win32" };
+    for (int a = 0; a < 2; a++) {
+        char dir[PATH_MAX];
+        snprintf(dir, sizeof dir, "%s/Contents/%s", path, arch[a]);
+        DIR *d = opendir(dir);
+        if (!d) continue;
+        struct dirent *de;
+        while ((de = readdir(d))) {
+            if (!ends_with_ci(de->d_name, ".vst3") && !ends_with_ci(de->d_name, ".dll")) continue;
+            snprintf(out, n, "%s/%s", dir, de->d_name);
+            closedir(d);
+            return 1;
+        }
+        closedir(d);
+    }
+    return 0;
+}
+
 static void vst_add(const char *path, int modern)
 {
     if (g_nvst >= 64 || !path || !*path) return;
@@ -4036,6 +4083,8 @@ static void vst_add(const char *path, int modern)
     const char *base = strrchr(ap, '/');
     path_stem_local(base ? base + 1 : ap, v->name, sizeof v->name);
     v->bits = v->is_vst3 ? 64 : pe_bits(ap);
+    if (v->is_vst3 && !vst3_binary_path(ap, v->binpath, sizeof v->binpath))
+        fprintf(stderr, "tved: VST3: no module binary found in %s\n", ap);
 
     if (v->is_vst3) {
         char mi[PATH_MAX];
@@ -4262,6 +4311,53 @@ static int fx_dir(Opt *o, const char *outdir, char *dir, size_t n, int *made)
 
 /* ------------------------------------------------------- VST audio bridge */
 
+static int wav_is_silent(const char *path)
+{
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    unsigned char hdr[12];
+    if (fread(hdr, 1, 12, f) != 12 || memcmp(hdr, "RIFF", 4) || memcmp(hdr + 8, "WAVE", 4)) {
+        fclose(f);
+        return 0;
+    }
+    int bits = 0, ch = 0;
+    long data_off = 0, data_size = 0;
+    for (;;) {
+        unsigned char c[8];
+        if (fread(c, 1, 8, f) != 8) break;
+        uint32_t sz = (uint32_t)c[4] | ((uint32_t)c[5] << 8) | ((uint32_t)c[6] << 16) | ((uint32_t)c[7] << 24);
+        long next = ftell(f) + (long)sz + (sz & 1);
+        if (!memcmp(c, "fmt ", 4)) {
+            unsigned char b[16];
+            if (sz < 16 || fread(b, 1, 16, f) != 16) break;
+            ch = b[2] | (b[3] << 8);
+            bits = b[14] | (b[15] << 8);
+        } else if (!memcmp(c, "data", 4)) {
+            data_off = ftell(f);
+            data_size = sz;
+            break;
+        }
+        if (fseek(f, next, SEEK_SET) != 0) break;
+    }
+    if (!data_off || ch < 1 || bits != 16) { fclose(f); return 0; }
+    if (fseek(f, data_off, SEEK_SET) != 0) { fclose(f); return 0; }
+    unsigned char buf[8192];
+    long left = data_size;
+    int silent = 1;
+    while (left > 0) {
+        size_t want = left < (long)sizeof buf ? (size_t)left : sizeof buf;
+        size_t got = fread(buf, 1, want, f);
+        if (got == 0) break;
+        for (size_t i = 0; i + 1 < got; i += 2) {
+            if (buf[i] || buf[i + 1]) { silent = 0; break; }
+        }
+        if (!silent) break;
+        left -= (long)got;
+    }
+    fclose(f);
+    return silent;
+}
+
 static int vst_process_clip(Project *P, Clip *c, int *plug, int np, const char *dir,
                             const char *relprefix, int *idx)
 {
@@ -4287,28 +4383,54 @@ static int vst_process_clip(Project *P, Clip *c, int *plug, int np, const char *
     int ok = 0;
     for (int k = 0; k < np; k++) {
         VstPlugin *v = &g_vst[plug[k]];
-        if (v->is_vst3) continue;
         char host[PATH_MAX], wp[PATH_MAX], wi[PATH_MAX], wo[PATH_MAX], out[PATH_MAX];
-        if (!vst_host_path(v->bits, host, sizeof host)) {
-            fprintf(stderr, "tved: VST: no %d-bit host for %s\n", v->bits, v->name);
-            break;
-        }
         snprintf(out, sizeof out, "%s/vst_%03d_%02d.wav", dir, n, k);
-        win_path(v->path, wp, sizeof wp);
         win_path(cur, wi, sizeof wi);
         win_path(out, wo, sizeof wo);
         Str vc = {0};
-        sa(&vc, "timeout 30 env WINEDEBUG=-all wine ");
-        shq(&vc, host);
-        sa(&vc, " "); shq(&vc, wp);
-        sa(&vc, " "); shq(&vc, wi);
-        sa(&vc, " "); shq(&vc, wo);
-        sa(&vc, " %d", P->ar);
+        if (v->is_vst3) {
+            if (!vst3_host_path(host, sizeof host)) {
+                fprintf(stderr, "tved: VST3: no host for %s\n", v->name);
+                break;
+            }
+            if (!v->binpath[0]) {
+                fprintf(stderr, "tved: VST3: no module binary for %s\n", v->name);
+                break;
+            }
+            win_path(v->binpath, wp, sizeof wp);
+            sa(&vc, "timeout 60 env WINEDEBUG=-all wine ");
+            shq(&vc, host);
+            sa(&vc, " "); shq(&vc, wp);
+            sa(&vc, " "); shq(&vc, wi);
+            sa(&vc, " "); shq(&vc, wo);
+            sa(&vc, " %d", P->ar);
+        } else {
+            if (!vst_host_path(v->bits, host, sizeof host)) {
+                fprintf(stderr, "tved: VST: no %d-bit host for %s\n", v->bits, v->name);
+                break;
+            }
+            win_path(v->path, wp, sizeof wp);
+            char vn[256];
+            vst_norm(v->name, vn, sizeof vn);
+            sa(&vc, "timeout 30 env WINEDEBUG=-all ");
+            if (strstr(vn, "vocodex")) sa(&vc, "TVED_VST_SETP=2=1 ");
+            sa(&vc, "wine ");
+            shq(&vc, host);
+            sa(&vc, " "); shq(&vc, wp);
+            sa(&vc, " "); shq(&vc, wi);
+            sa(&vc, " "); shq(&vc, wo);
+            sa(&vc, " %d", P->ar);
+        }
         rc = run(vc.s);
         sfree(&vc);
         struct stat vstst;
         if (rc || stat(out, &vstst) != 0 || vstst.st_size <= 44) {
             fprintf(stderr, "tved: VST: %s failed on %s (exit %d); continuing\n", v->name, P->m[src].path, rc);
+            unlink(out);
+            break;
+        }
+        if (wav_is_silent(out)) {
+            fprintf(stderr, "tved: VST: %s produced silence on %s; skipping it\n", v->name, P->m[src].path);
             unlink(out);
             break;
         }
@@ -4372,14 +4494,6 @@ static int prepare_vstfx(Project *P, Opt *o, const char *outdir, const char *rel
         for (int k = 0; k < c->nvstfx && np < 8; k++) {
             int m = vst_match(c->vstfx[k]);
             if (m < 0) continue;
-            if (g_vst[m].is_vst3) {
-                static int warned_vst3;
-                if (!warned_vst3) {
-                    fprintf(stderr, "tved: VST3 DSP is not implemented yet; matching only (%s)\n", g_vst[m].name);
-                    warned_vst3 = 1;
-                }
-                continue;
-            }
             int dup = 0;
             for (int z = 0; z < np; z++) if (plug[z] == m) dup = 1;
             if (!dup) plug[np++] = m;
@@ -8507,7 +8621,7 @@ static void usage(void)
          "  --enable-extra-keyframes  split animated OFX effects into interpolated clip segments\n"
          "  --enable-multipitch       allow multipitch= audio clips (finds or downloads multipitch)\n"
          "  --vst-plugin DLL          bridge one VST2 plugin to matching Vegas audio clips\n"
-         "  --modern-vst-plugin FILE  register a VST3 plugin (metadata/match; DSP pending)\n"
+         "  --modern-vst-plugin FILE  bridge a VST3 plugin (64-bit, via bundled host)\n"
          "  --multiple-vsts [DIRS]    scan current dir or comma-separated dirs for VSTs\n"
          "  --fx-clip N=EFFECT[=VALUE]  extra effect on video clip N (tv wavev invert gray hue sat punch ...)\n"
          "  --last-in-front  --blend TRACK=MODE  --font FILE  --coord WxH  --time-unit N (default 1e7)\n"

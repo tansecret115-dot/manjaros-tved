@@ -29,7 +29,7 @@ It also includes a VEGAS-style TUI with a live preview, timeline, clip trimming,
 - **Keyframed effect import** — `--enable-extra-keyframes` samples almost every animated OFX effect parameter, including Pan/Crop and track effects, into short interpolated segments.
 - **Third-party import approximations** — NewBlue, Sapphire, Boris FX, Red Giant, and HitFilm plugins map to the closest native tved effect instead of being dropped.
 - **3D Shadow** — a floor-level shadow/extrusion card for layered roomscan-style panels.
-- **Audio effects** — vibrato, tremolo, echo, reverb, chorus, flanger, phaser, bitcrush, EQ, filters, fades, multi-voice pitch mixing, and optional Windows VST2 bridging through Wine.
+- **Audio effects** — vibrato, tremolo, echo, reverb, chorus, flanger, phaser, bitcrush, EQ, filters, fades, multi-voice pitch mixing, and optional Windows VST2/VST3 bridging through Wine.
 - **Terminal timeline editor** — VEGAS-like layout, live preview, mouse and keyboard editing.
 - **Fast ffmpeg rendering** — chunked, optionally parallel, with hardware encoder support.
 - **Single C file** — no build system, no runtime dependencies beyond ffmpeg/ffprobe.
@@ -41,7 +41,7 @@ It also includes a VEGAS-style TUI with a live preview, timeline, clip trimming,
 - For MP4 output: an ffmpeg build with `libx264` and AAC
 - ffmpeg's `rubberband` filter for high-quality and keyframed pitch shifting
 - Optional: the external `multipitch` tool for `multipitch=` audio clips
-- Optional: Wine plus the bundled `vsthost32.exe` / `vsthost64.exe` for VST2 processing
+- Optional: Wine plus the bundled `vsthost32.exe` / `vsthost64.exe` / `vst3host64.exe` for VST processing
 - A terminal with Unicode support for the TUI
 
 ## Build
@@ -50,12 +50,14 @@ It also includes a VEGAS-style TUI with a live preview, timeline, clip trimming,
 cc -O2 -Wall -Wextra -o tved tved.c -lm
 ```
 
-Optional VST2 bridge hosts (they are already included in this repository; rebuild them with MinGW after changing `vsthost.c`):
+Optional VST bridge hosts (they are already included in this repository; rebuild them with MinGW after changing the host sources):
 
 ```sh
-i686-w64-mingw32-gcc -O2 -o vsthost32.exe vsthost.c
-x86_64-w64-mingw32-gcc -O2 -o vsthost64.exe vsthost.c
+i686-w64-mingw32-gcc -O2 -o vsthost32.exe vsthost.c -lole32 -loleaut32 -luuid
+x86_64-w64-mingw32-gcc -O2 -o vsthost64.exe vsthost.c -lole32 -loleaut32 -luuid
 ```
+
+`vst3host64.exe` is built from `vst3host.cpp` and the Steinberg VST3 SDK. On Arch, install `vst3sdk` and `mingw-w64-gcc`, then run `./build-vst3host.sh`. Set `VST3SDK=/path/to/vst3sdk` if the SDK is somewhere else.
 
 ## Install
 
@@ -132,13 +134,19 @@ tved looks for `multipitch` next to its own executable, in `PATH`, in common ins
 
 ### VST bridge
 
-Windows VST2 effects can be used when the matching plugin is supplied explicitly:
+Windows VST2 and VST3 effects can be used when the matching plugin is supplied explicitly:
 
 ```sh
-./tved render project.veg --all-media clip.mp4 -o out.mp4   --vst-plugin "/mnt/OS/Program Files (x86)/VstPlugins/CMT_Bitcrusher_2/CMT_Bitcrusher_2.dll"
+./tved render project.veg --all-media clip.mp4 -o out.mp4 \
+  --vst-plugin "/mnt/OS/Program Files (x86)/VstPlugins/CMT_Bitcrusher_2/CMT_Bitcrusher_2.dll"
+
+./tved render project.tved -o out.mp4 \
+  --modern-vst-plugin "/mnt/OS/Program Files (x86)/VstPlugins/64 bit/ElastiquePitchV2.vst3"
 
 ./tved import project.veg --vst-plugin plugin.dll -o project.tved
 ```
+
+`--modern-vst-plugin` accepts a `.vst3` bundle or the module binary inside it. For a bundle, tved resolves `Contents/x86_64-win/*.vst3` automatically. 32-bit VST3 modules are not supported yet.
 
 `--multiple-vsts` scans the current directory when it has no value, or a comma-separated list of directories:
 
@@ -155,10 +163,13 @@ Matching rules:
 - Partial matches such as `Frequency Shifter` ↔ `Full Bucket Frequency Shifter` are accepted.
 - If a project effect has no matching plugin, it is skipped and rendering continues.
 - If no VST arguments are supplied, all VST effects are ignored.
+- If a plugin produces an all-silent output, the dry audio is kept and that effect is skipped; a broken plugin cannot silence a clip.
 
 VST effects are read from the audio plug-in chains of `.veg` files and preserved as `vstfx="Name"` options in the generated `.tved` file. Existing speed, pitch, multipitch, volume, and native audio effects still apply afterward.
 
-**Current limits:** VST2 hosting uses the included Windows host executables under Wine. VST3 files are registered and name-matched with `--modern-vst-plugin`, but VST3 audio DSP is not implemented yet. Some plugins fail under Wine (notably the installed IL Vocodex); such failures are logged and that effect is skipped.
+IL Vocodex needs its modulator input enabled to produce sound. When tved matches a Vocodex plugin it sets the modulator pass-through parameter as a compatibility default, so the clip self-vocodes when the project sidechain is not available. Other VST effects use their default preset; project parameter automation and saved VST chunks are not decoded yet.
+
+**Current limits:** VST2 and VST3 hosting use the included Windows host executables under Wine. VST3 support is 64-bit only. VST failures and silent outputs are logged, and the render continues with the dry audio.
 
 ```text
 video 2 0 3 clip in=2 x=880 y=40 w=360 h=202 opacity=0.9
@@ -302,7 +313,7 @@ Common options:
 - `--music FILE` — replace all MP3/WAV music media with one file
 - `--enable-multipitch` — allow `multipitch=` audio clips
 - `--vst-plugin FILE` — bridge one Windows VST2 DLL
-- `--modern-vst-plugin FILE` — register a VST3 bundle/file for name matching
+- `--modern-vst-plugin FILE` — bridge one 64-bit VST3 bundle/file
 - `--multiple-vsts [DIRS]` — scan current dir or comma-separated dirs for VSTs
 - `--no-audio`, `--keep`, `--print`
 
