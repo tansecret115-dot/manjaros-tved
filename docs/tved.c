@@ -4459,8 +4459,16 @@ static int vst_process_clip(Project *P, Clip *c, int *plug, int *sidx, int np, c
             sa(&vc, "timeout 30 env WINEDEBUG=-all ");
             if (have_chunk) { sa(&vc, "TVED_VST_CHUNKFILE="); shq(&vc, wstate); sa(&vc, " "); }
             if (setbuf[0]) { sa(&vc, "TVED_VST_SETP="); shq(&vc, setbuf); sa(&vc, " "); }
-            if (si >= 0 && c->vstpreset[si][0] && !have_chunk && !c->vstset[si][0]) {
+            if (si >= 0 && c->vstpreset[si][0] && !have_chunk && !c->vstset[si][0] &&
+                !strstr(vn, "vocodex")) {
                 sa(&vc, "TVED_VST_PROGRAM="); shq(&vc, c->vstpreset[si]); sa(&vc, " ");
+            }
+            if (getenv("TVED_VST_DEBUG")) {
+                struct stat sst; long ssz = 0;
+                if (statefile[0] && stat(statefile, &sst) == 0) ssz = (long)sst.st_size;
+                fprintf(stderr, "tved: VST state: chunk=%d file=%s size=%ld set=%s preset=%s\n",
+                        have_chunk, statefile, ssz, setbuf,
+                        (si >= 0 ? c->vstpreset[si] : ""));
             }
             sa(&vc, "wine ");
             shq(&vc, host);
@@ -4469,9 +4477,10 @@ static int vst_process_clip(Project *P, Clip *c, int *plug, int *sidx, int np, c
             sa(&vc, " "); shq(&vc, wo);
             sa(&vc, " %d", P->ar);
         }
+        if (getenv("TVED_VST_DEBUG")) fprintf(stderr, "tved: VST cmd: %s\n", vc.s);
         rc = run(vc.s);
         sfree(&vc);
-        if (!v->is_vst3 && sidx[k] >= 0) {
+        if (!v->is_vst3 && sidx[k] >= 0 && !getenv("TVED_VST_KEEP")) {
             char sf[PATH_MAX];
             snprintf(sf, sizeof sf, "%s/vst_state_%03d_%02d.bin", dir, n, k);
             unlink(sf);
@@ -4591,6 +4600,11 @@ static int prepare_vstfx(Project *P, Opt *o, const char *outdir, const char *rel
 static void mp_cleanup(Opt *o)
 {
     if (!o->mpdir[0]) return;
+    if (getenv("TVED_VST_KEEP")) {
+        fprintf(stderr, "tved: audio effects kept in %s\n", o->mpdir);
+        o->mpdir[0] = 0;
+        return;
+    }
     Str c = {0};
     sa(&c, "rm -rf "); shq(&c, o->mpdir); run(c.s);
     sfree(&c);
@@ -6805,7 +6819,7 @@ static void vst_extract_names(const uint8_t *b, size_t bl, VEv *e)
                 uint32_t pc = rd32be(blk + 16);
                 uint32_t cs = rd32be(blk + 48);
                 (void)pc;
-                if (cs > 0 && 52 + (size_t)cs <= blen) {
+                if (cs > 0 && cs <= 3000 && 52 + (size_t)cs <= blen) {
                     state_preset_name(blk, blen, preset, sizeof preset);
                     b64_encode(blk + 52, cs, chunk, sizeof chunk);
                 }
