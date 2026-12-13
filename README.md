@@ -167,9 +167,15 @@ Matching rules:
 
 VST effects are read from the audio plug-in chains of `.veg` files and preserved as `vstfx="Name"` options in the generated `.tved` file. Existing speed, pitch, multipitch, volume, and native audio effects still apply afterward.
 
-IL Vocodex needs its modulator input enabled to produce sound. When tved matches a Vocodex plugin it sets the modulator pass-through parameter as a compatibility default, so the clip self-vocodes when the project sidechain is not available. Other VST effects use their default preset; project parameter automation and saved VST chunks are not decoded yet.
+Saved VST2 preset state from `.veg` files is decoded and preserved in generated `.tved` files:
 
-**Current limits:** VST2 and VST3 hosting use the included Windows host executables under Wine. VST3 support is 64-bit only. VST failures and silent outputs are logged, and the render continues with the dry audio.
+- `vstpreset="Name"` — saved preset/program name.
+- `vstset="0=0.5;1=1.0;..."` — saved parameter values (`FxCk`/`.fxp` program presets).
+- `vstchunk="<base64>"` — saved plugin program chunk (`FPCh`/`.fxp` chunks).
+
+The same `CcnK` + `FPCh`/`FxCk` layout is used by standard VST2 `.fxp` presets, so project presets and external `.fxp` files decode with the same rules. IL Vocodex needs its modulator input enabled to produce sound; tved appends the compatibility setting after the saved state, so the clip self-vocodes when the project sidechain is unavailable. VST3 saved state is not decoded yet; VST3 plugins currently use their default preset.
+
+**Current limits:** VST2 and VST3 hosting use the included Windows host executables under Wine. VST3 support is 64-bit only. VST3 saved presets are not decoded yet. VST failures and silent outputs are logged, and the render continues with the dry audio.
 
 ```text
 video 2 0 3 clip in=2 x=880 y=40 w=360 h=202 opacity=0.9

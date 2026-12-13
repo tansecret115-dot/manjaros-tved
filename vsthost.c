@@ -225,6 +225,43 @@ static void set_params(AEffect *e)
     }
 }
 
+static void norm_name(const char *s, char *out, size_t n)
+{
+    size_t k = 0;
+    for (; *s && k + 1 < n; s++) {
+        unsigned char c = (unsigned char)*s;
+        if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+        if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) out[k++] = (char)c;
+    }
+    out[k] = 0;
+}
+
+static void set_program_by_name(AEffect *e)
+{
+    const char *want = getenv("TVED_VST_PROGRAM");
+    if (!want || !*want) return;
+    char wn[256];
+    norm_name(want, wn, sizeof wn);
+    if (!wn[0]) return;
+    int orig = (int)dispatch(e, 3, 0, 0, NULL, 0); /* effGetProgram */
+    for (int i = 0; i < e->numPrograms; i++) {
+        char pn[256] = {0};
+        dispatch(e, 29, i, 0, pn, 0); /* effGetProgramNameIndexed */
+        if (!pn[0]) {
+            dispatch(e, 2, 0, i, NULL, 0); /* effSetProgram */
+            dispatch(e, 5, 0, 0, pn, 0);   /* effGetProgramName */
+        }
+        char pnn[256];
+        norm_name(pn, pnn, sizeof pnn);
+        if (!strcmp(pnn, wn)) {
+            dispatch(e, 2, 0, i, NULL, 0);
+            return;
+        }
+    }
+    if (orig >= 0 && orig < e->numPrograms)
+        dispatch(e, 2, 0, orig, NULL, 0);
+}
+
 static void load_chunk(AEffect *e)
 {
     const char *path = getenv("TVED_VST_CHUNKFILE");
@@ -289,6 +326,17 @@ int main(int argc, char **argv)
         printf("name=%s\nvendor=%s\nproduct=%s\n", name, vendor, product);
         printf("unique=%08x\nprograms=%d\nparams=%d\ninputs=%d\noutputs=%d\n",
                (unsigned)e->uniqueID, e->numPrograms, e->numParams, e->numInputs, e->numOutputs);
+        printf("flags=%08x initialDelay=%d\n", (unsigned)e->flags, e->initialDelay);
+        const char *cd = getenv("TVED_VST_CHUNKDUMP");
+        if (cd && *cd) {
+            void *chunk = NULL;
+            intptr_t csz = dispatch(e, 23, 0, 0, &chunk, 0);
+            printf("chunk=%lld ptr=%p\n", (long long)csz, chunk);
+            if (csz > 0 && chunk) {
+                FILE *cf = fopen(cd, "wb");
+                if (cf) { fwrite(chunk, 1, (size_t)csz, cf); fclose(cf); }
+            }
+        }
         for (int i = 0; i < e->numParams && i < 256; i++) {
             char pn[256] = {0};
             dispatch(e, 8, i, 0, pn, 0);
@@ -320,6 +368,15 @@ int main(int argc, char **argv)
     dispatch(e, 21, 0, 0, NULL, 0); /* effSetProcessPrecision float */
     load_chunk(e);
     set_params(e);
+    set_program_by_name(e);
+    if (getenv("TVED_VST_PARAMS")) {
+        for (int i = 0; i < e->numParams && i < 128; i++) {
+            char pn[256] = {0};
+            dispatch(e, 8, i, 0, pn, 0);
+            float v = e->getParameter ? ((GetParameterProc)(uintptr_t)e->getParameter)(e, i) : 0;
+            fprintf(stderr, "tved-vsthost: param[%d] %-28s %.6f\n", i, pn, v);
+        }
+    }
     dispatch(e, 12, 0, 1, NULL, 0); /* effMainsChanged */
     if (e->flags & 0x10000) dispatch(e, 71, 0, 0, NULL, 0); /* effStartProcess, if supported */
 

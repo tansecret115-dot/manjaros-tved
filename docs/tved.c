@@ -237,6 +237,9 @@ typedef struct {
     double in, speed, pitch, vol;
     char multipitch[256];             /* comma-separated semitone voices */
     char vstfx[8][128]; int nvstfx;   /* audio VST effect names from a Vegas project */
+    char vstpreset[8][64];            /* saved VST preset/program name */
+    char vstset[8][1024];             /* saved VST parameter values: i=v;i=v;... */
+    char vstchunk[8][4096];           /* saved VST2 chunk (base64) */
     int audio_media_override;         /* preprocessed audio WAV, or -1 */
     int has_rect; double x, y, w, h; /* placement on the canvas (project pixels) */
     double opacity; int flip, reverse; char blend[24];      /* flip: 1 horizontal, 2 vertical, 3 both */
@@ -981,6 +984,7 @@ static void parse_clip(Project *P, int ln, char **t, int n)
         double d;
         int ok = 1, applies = 1;
         int vis = kind != K_AUDIO, isav = kind == K_VIDEO || kind == K_AUDIO;
+        int last_vst = c.nvstfx - 1;
         if (!strcmp(k, "in")) { applies = isav; ok = parse_time(v, &c.in) && c.in >= 0; }
         else if (!strcmp(k, "speed")) { applies = isav; ok = parse_num(v, &c.speed) && c.speed > 0; }
         else if (!strcmp(k, "reverse")) { applies = isav; ok = parse_num(v, &d) && (d == 0 || d == 1); c.reverse = d != 0; }
@@ -994,7 +998,23 @@ static void parse_clip(Project *P, int ln, char **t, int n)
             if (c.nvstfx < 8 && *v) {
                 snprintf(c.vstfx[c.nvstfx], sizeof c.vstfx[0], "%s", v);
                 c.nvstfx++;
+                last_vst = c.nvstfx - 1;
             } else ok = 0;
+        }
+        else if (!strcmp(k, "vstpreset") || !strcmp(k, "vstprogram")) {
+            applies = kind == K_AUDIO || both;
+            if (last_vst >= 0) snprintf(c.vstpreset[last_vst], sizeof c.vstpreset[0], "%s", v);
+            else ok = 0;
+        }
+        else if (!strcmp(k, "vstset") || !strcmp(k, "vstparams")) {
+            applies = kind == K_AUDIO || both;
+            if (last_vst >= 0) snprintf(c.vstset[last_vst], sizeof c.vstset[0], "%s", v);
+            else ok = 0;
+        }
+        else if (!strcmp(k, "vstchunk") || !strcmp(k, "vststate")) {
+            applies = kind == K_AUDIO || both;
+            if (last_vst >= 0) snprintf(c.vstchunk[last_vst], sizeof c.vstchunk[0], "%s", v);
+            else ok = 0;
         }
         else if (!strcmp(k, "vol")) { applies = kind == K_AUDIO || both; ok = parse_num(v, &c.vol) && c.vol >= 0; }
         else if (!strcmp(k, "volkey")) { applies = kind == K_AUDIO || both; ok = parse_key_list(v, c.vol_t, c.vol_v, &c.nvolk); }
@@ -4358,7 +4378,7 @@ static int wav_is_silent(const char *path)
     return silent;
 }
 
-static int vst_process_clip(Project *P, Clip *c, int *plug, int np, const char *dir,
+static int vst_process_clip(Project *P, Clip *c, int *plug, int *sidx, int np, const char *dir,
                             const char *relprefix, int *idx)
 {
     char inwav[PATH_MAX], finalwav[PATH_MAX] = "", fname[64];
@@ -4412,8 +4432,36 @@ static int vst_process_clip(Project *P, Clip *c, int *plug, int np, const char *
             win_path(v->path, wp, sizeof wp);
             char vn[256];
             vst_norm(v->name, vn, sizeof vn);
+            int si = sidx[k];
+            char statefile[PATH_MAX] = "", wstate[PATH_MAX] = "", setbuf[1200] = "";
+            int have_chunk = 0;
+            if (si >= 0 && c->vstchunk[si][0]) {
+                uint8_t raw[8192];
+                size_t rn = b64_decode(c->vstchunk[si], raw, sizeof raw);
+                if (rn > 0) {
+                    snprintf(statefile, sizeof statefile, "%s/vst_state_%03d_%02d.bin", dir, n, k);
+                    FILE *sf = fopen(statefile, "wb");
+                    if (sf) {
+                        if (fwrite(raw, 1, rn, sf) == rn) {
+                            win_path(statefile, wstate, sizeof wstate);
+                            have_chunk = 1;
+                        }
+                        fclose(sf);
+                    }
+                }
+            }
+            if (si >= 0 && c->vstset[si][0])
+                snprintf(setbuf, sizeof setbuf, "%s", c->vstset[si]);
+            if (strstr(vn, "vocodex")) {
+                if (setbuf[0]) strncat(setbuf, ";2=1", sizeof setbuf - strlen(setbuf) - 1);
+                else snprintf(setbuf, sizeof setbuf, "2=1");
+            }
             sa(&vc, "timeout 30 env WINEDEBUG=-all ");
-            if (strstr(vn, "vocodex")) sa(&vc, "TVED_VST_SETP=2=1 ");
+            if (have_chunk) { sa(&vc, "TVED_VST_CHUNKFILE="); shq(&vc, wstate); sa(&vc, " "); }
+            if (setbuf[0]) { sa(&vc, "TVED_VST_SETP="); shq(&vc, setbuf); sa(&vc, " "); }
+            if (si >= 0 && c->vstpreset[si][0] && !have_chunk && !c->vstset[si][0]) {
+                sa(&vc, "TVED_VST_PROGRAM="); shq(&vc, c->vstpreset[si]); sa(&vc, " ");
+            }
             sa(&vc, "wine ");
             shq(&vc, host);
             sa(&vc, " "); shq(&vc, wp);
@@ -4423,6 +4471,11 @@ static int vst_process_clip(Project *P, Clip *c, int *plug, int np, const char *
         }
         rc = run(vc.s);
         sfree(&vc);
+        if (!v->is_vst3 && sidx[k] >= 0) {
+            char sf[PATH_MAX];
+            snprintf(sf, sizeof sf, "%s/vst_state_%03d_%02d.bin", dir, n, k);
+            unlink(sf);
+        }
         struct stat vstst;
         if (rc || stat(out, &vstst) != 0 || vstst.st_size <= 44) {
             fprintf(stderr, "tved: VST: %s failed on %s (exit %d); continuing\n", v->name, P->m[src].path, rc);
@@ -4489,33 +4542,41 @@ static int prepare_vstfx(Project *P, Opt *o, const char *outdir, const char *rel
         Clip *c = &P->c[i];
         if ((c->kind != K_AUDIO && c->kind != K_VIDEO) || c->nvstfx == 0) continue;
         if (c->start + c->len <= fx_start || c->start >= fx_end) continue;
-        int plug[8], np = 0;
+        int plug[8], sidx[8], np = 0;
         char key[256] = "";
+        uint32_t statehash = 2166136261u;
         for (int k = 0; k < c->nvstfx && np < 8; k++) {
             int m = vst_match(c->vstfx[k]);
             if (m < 0) continue;
             int dup = 0;
             for (int z = 0; z < np; z++) if (plug[z] == m) dup = 1;
-            if (!dup) plug[np++] = m;
+            if (!dup) {
+                plug[np] = m;
+                sidx[np] = k;
+                np++;
+            }
             char part[32];
             snprintf(part, sizeof part, "%s%d", np > 1 ? "," : "", m);
             strncat(key, part, sizeof key - strlen(key) - 1);
+            const char *st[3] = { c->vstpreset[k], c->vstset[k], c->vstchunk[k] };
+            for (int z = 0; z < 3; z++)
+                for (const char *q = st[z]; *q; q++) { statehash ^= (unsigned char)*q; statehash *= 16777619u; }
         }
         if (!np) continue;
         int src = c->media;
         char fullkey[300];
-        snprintf(fullkey, sizeof fullkey, "%d:%s", src, key);
+        snprintf(fullkey, sizeof fullkey, "%d:%s:%08x", src, key, statehash);
         int found = -2;
-        for (int k = 0; k < ncache; k++) if (cache[k].src == src && !strcmp(cache[k].key, key)) { found = cache[k].out; break; }
+        for (int k = 0; k < ncache; k++) if (cache[k].src == src && !strcmp(cache[k].key, fullkey)) { found = cache[k].out; break; }
         if (found >= 0) { c->audio_media_override = found; continue; }
         if (found == -1) continue;
         int out = -1;
-        if (vst_process_clip(P, c, plug, np, dir, relprefix, &idx)) {
+        if (vst_process_clip(P, c, plug, sidx, np, dir, relprefix, &idx)) {
             out = c->audio_media_override;
             done++;
         }
         cache[ncache].src = src;
-        snprintf(cache[ncache].key, sizeof cache[ncache].key, "%s", key);
+        snprintf(cache[ncache].key, sizeof cache[ncache].key, "%s", fullkey);
         cache[ncache].out = out;
         ncache++;
     }
@@ -5324,6 +5385,9 @@ typedef struct {
     char name[512];                      /* source name; after import: the file path */
     char orig[512];
     char vstfx[8][128]; int nvstfx;      /* custom VST audio effects on this event */
+    char vstpreset[8][64];               /* saved VST preset/program name */
+    char vstset[8][1024];                /* saved VST parameter values */
+    char vstchunk[8][4096];              /* saved VST2 chunk (base64) */
     VKey *pc; int npc, pcw, pch;
     VFx *fx; int nfx;
     int seq;                             /* file order, for stable sorts */
@@ -6653,7 +6717,49 @@ static void parse_vfx_one(const uint8_t *b, size_t bl, VFx *v)
     }
 }
 
-/* Audio plug-in chain: find Sony Pitch Shift (and the common neutral plug-ins) in the b66a95ce chunk. */
+/* Audio plug-in chain: find custom VST effects and decode the preset state VEGAS saved
+ * in the b66a95ce chunk. Two layouts are used:
+ *   CcnK + BE32 length + FxCk + ...  (preset name + big-endian parameter values)
+ *   CcnK + BE32 length + FPCh + ...  (preset name + VST program chunk)
+ */
+static uint32_t rd32be(const uint8_t *p)
+{
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
+}
+
+static float rdfloatbe(const uint8_t *p)
+{
+    uint32_t u = rd32be(p);
+    float f;
+    memcpy(&f, &u, sizeof f);
+    return f;
+}
+
+static void b64_encode(const uint8_t *in, size_t n, char *out, size_t os)
+{
+    static const char tab[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    size_t o = 0;
+    for (size_t i = 0; i < n && o + 4 < os; i += 3) {
+        uint32_t v = (uint32_t)in[i] << 16;
+        int left = (int)(n - i);
+        if (left > 1) v |= (uint32_t)in[i + 1] << 8;
+        if (left > 2) v |= in[i + 2];
+        out[o++] = tab[(v >> 18) & 63];
+        out[o++] = tab[(v >> 12) & 63];
+        out[o++] = left > 1 ? tab[(v >> 6) & 63] : '=';
+        out[o++] = left > 2 ? tab[v & 63] : '=';
+    }
+    if (os) out[o < os ? o : os - 1] = 0;
+}
+
+static void state_preset_name(const uint8_t *blk, size_t blen, char *out, size_t n)
+{
+    size_t k = 0;
+    for (size_t i = 20; i < blen && i < 48 && blk[i] && k + 1 < n; i++)
+        if (blk[i] >= 0x20 && blk[i] < 0x7f) out[k++] = (char)blk[i];
+    out[k] = 0;
+}
+
 static void vst_extract_names(const uint8_t *b, size_t bl, VEv *e)
 {
     for (size_t q = 0; q + 20 < bl; q += 2) {
@@ -6670,9 +6776,54 @@ static void vst_extract_names(const uint8_t *b, size_t bl, VEv *e)
         guid_str(b + q + 4 + n, guid);
         size_t gl = strlen(guid);
         if (gl < 12 || strcmp(guid + gl - 12, "0007e95d36fa")) continue;
+
+        size_t after = q + 4 + n + 16;
+        char preset[64] = "", set[1024] = "", chunk[4096] = "";
+        if (after + 8 <= bl) {
+            uint32_t size1 = rd32(b + after);
+            const uint8_t *state = b + after + 8;
+            const uint8_t *blk = state;
+            size_t blen = size1;
+            if (size1 >= 8 && after + 8 + (size_t)size1 <= bl &&
+                !memcmp(state, "CcnK", 4)) {
+                blk = state + 8;
+                blen = (size_t)size1 - 8;
+            }
+            if (blen >= 52 && !memcmp(blk, "FxCk", 4)) {
+                uint32_t pc = rd32be(blk + 16);
+                if (pc <= 4096 && 48 + (size_t)pc * 4 <= blen) {
+                    state_preset_name(blk, blen, preset, sizeof preset);
+                    size_t o = 0;
+                    for (uint32_t i = 0; i < pc && o + 24 < sizeof set; i++) {
+                        int w = snprintf(set + o, sizeof set - o, "%s%u=%.9g", i ? ";" : "", i,
+                                         rdfloatbe(blk + 48 + (size_t)i * 4));
+                        if (w <= 0) break;
+                        o += (size_t)w;
+                    }
+                }
+            } else if (blen >= 56 && !memcmp(blk, "FPCh", 4)) {
+                uint32_t pc = rd32be(blk + 16);
+                uint32_t cs = rd32be(blk + 48);
+                (void)pc;
+                if (cs > 0 && 52 + (size_t)cs <= blen) {
+                    state_preset_name(blk, blen, preset, sizeof preset);
+                    b64_encode(blk + 52, cs, chunk, sizeof chunk);
+                }
+            }
+        }
+
         int dup = 0;
-        for (int i = 0; i < e->nvstfx; i++) if (!strcmp(e->vstfx[i], name)) dup = 1;
-        if (!dup && e->nvstfx < 8) snprintf(e->vstfx[e->nvstfx++], sizeof e->vstfx[0], "%s", name);
+        for (int i = 0; i < e->nvstfx; i++)
+            if (!strcmp(e->vstfx[i], name) && !strcmp(e->vstpreset[i], preset) &&
+                !strcmp(e->vstset[i], set) && !strcmp(e->vstchunk[i], chunk))
+                dup = 1;
+        if (!dup && e->nvstfx < 8) {
+            int i = e->nvstfx++;
+            snprintf(e->vstfx[i], sizeof e->vstfx[0], "%s", name);
+            snprintf(e->vstpreset[i], sizeof e->vstpreset[0], "%s", preset);
+            snprintf(e->vstset[i], sizeof e->vstset[0], "%s", set);
+            snprintf(e->vstchunk[i], sizeof e->vstchunk[0], "%s", chunk);
+        }
     }
 }
 
@@ -8304,7 +8455,12 @@ static char *veg_to_tved(const char *vegfile, VegOpt *O)
         if (fabs(avol - 1) > 1e-6) sa(&alines, " vol=%.6f", avol);
         if (e->fade_in > 1e-6) sa(&alines, " fadein=%.6f,%s", e->fade_in, fade_curve_name(e->fade_in_curve));
         if (e->fade_out > 1e-6) sa(&alines, " fadeout=%.6f,%s", e->fade_out, fade_curve_name(e->fade_out_curve));
-        for (int v = 0; v < e->nvstfx; v++) { sa(&alines, " vstfx="); quote_tved(&alines, e->vstfx[v]); }
+        for (int v = 0; v < e->nvstfx; v++) {
+            sa(&alines, " vstfx="); quote_tved(&alines, e->vstfx[v]);
+            if (e->vstpreset[v][0]) { sa(&alines, " vstpreset="); quote_tved(&alines, e->vstpreset[v]); }
+            if (e->vstset[v][0]) { sa(&alines, " vstset="); quote_tved(&alines, e->vstset[v]); }
+            if (e->vstchunk[v][0]) { sa(&alines, " vstchunk="); quote_tved(&alines, e->vstchunk[v]); }
+        }
         sa(&alines, "\n");
     }
     Str out = {0};
@@ -8666,6 +8822,9 @@ static void usage(void)
          "  pitchkey=T,S;T,S  animated pitch in semitones (smooth with pitch rubberband)\n"
          "  multipitch=S1,S2,...  multi-voice pitch mix (needs --enable-multipitch)\n"
          "  vstfx=\"NAME\"  audio-side VST effect marker (needs --vst-plugin)\n"
+         "  vstpreset=\"NAME\"  saved VST preset/program name\n"
+         "  vstset=\"i=v;...\"  saved VST2 parameter values\n"
+         "  vstchunk=\"BASE64\"  saved VST2 program chunk\n"
          "  x y w h  where the clip's frame goes (default: the whole frame). The picture is fitted\n"
          "         inside keeping its shape; the rest is see-through, so lower tracks show\n"
          "  win    Pan/Crop like Vegas: the part of the source to show, centre x,y and width,height\n"
