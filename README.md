@@ -29,7 +29,7 @@ It also includes a VEGAS-style TUI with a live preview, timeline, clip trimming,
 - **Keyframed effect import** — `--enable-extra-keyframes` samples almost every animated OFX effect parameter, including Pan/Crop and track effects, into short interpolated segments.
 - **Third-party import approximations** — NewBlue, Sapphire, Boris FX, Red Giant, and HitFilm plugins map to the closest native tved effect instead of being dropped.
 - **3D Shadow** — a floor-level shadow/extrusion card for layered roomscan-style panels.
-- **Audio effects** — vibrato, tremolo, echo, reverb, chorus, flanger, phaser, bitcrush, EQ, filters, fades, and multi-voice pitch mixing.
+- **Audio effects** — vibrato, tremolo, echo, reverb, chorus, flanger, phaser, bitcrush, EQ, filters, fades, multi-voice pitch mixing, and optional Windows VST2 bridging through Wine.
 - **Terminal timeline editor** — VEGAS-like layout, live preview, mouse and keyboard editing.
 - **Fast ffmpeg rendering** — chunked, optionally parallel, with hardware encoder support.
 - **Single C file** — no build system, no runtime dependencies beyond ffmpeg/ffprobe.
@@ -41,12 +41,20 @@ It also includes a VEGAS-style TUI with a live preview, timeline, clip trimming,
 - For MP4 output: an ffmpeg build with `libx264` and AAC
 - ffmpeg's `rubberband` filter for high-quality and keyframed pitch shifting
 - Optional: the external `multipitch` tool for `multipitch=` audio clips
+- Optional: Wine plus the bundled `vsthost32.exe` / `vsthost64.exe` for VST2 processing
 - A terminal with Unicode support for the TUI
 
 ## Build
 
 ```sh
 cc -O2 -Wall -Wextra -o tved tved.c -lm
+```
+
+Optional VST2 bridge hosts (they are already included in this repository; rebuild them with MinGW after changing `vsthost.c`):
+
+```sh
+i686-w64-mingw32-gcc -O2 -o vsthost32.exe vsthost.c
+x86_64-w64-mingw32-gcc -O2 -o vsthost64.exe vsthost.c
 ```
 
 ## Install
@@ -121,6 +129,36 @@ audio 2 0 4 clip multipitch=-12,0,12
 ```
 
 tved looks for `multipitch` next to its own executable, in `PATH`, in common install locations, and at `~/IronVideo/editor/multipitch`. If it is not found, tved downloads it into `~/.cache/tved/multipitch`; if that download fails, rendering stops with an error. Override the search with `TVED_MULTIPITCH=/path/to/multipitch`. The source audio is preprocessed once per source/voice list, so a long source can take a while.
+
+### VST bridge
+
+Windows VST2 effects can be used when the matching plugin is supplied explicitly:
+
+```sh
+./tved render project.veg --all-media clip.mp4 -o out.mp4   --vst-plugin "/mnt/OS/Program Files (x86)/VstPlugins/CMT_Bitcrusher_2/CMT_Bitcrusher_2.dll"
+
+./tved import project.veg --vst-plugin plugin.dll -o project.tved
+```
+
+`--multiple-vsts` scans the current directory when it has no value, or a comma-separated list of directories:
+
+```sh
+./tved render project.tved -o out.mp4 --multiple-vsts
+./tved render project.tved -o out.mp4 --multiple-vsts "/path/one,/path/two"
+```
+
+Matching rules:
+
+- Plugin and effect names are normalized, case-insensitive, and punctuation-insensitive.
+- `IL Vocodex` also matches `IL Vocodex (demo)` / `IL Vocodex (Old Version)`.
+- `OrangeVocoder`, `Orange Vocoder`, and VEGAS's registered name `Effect` are treated as the same plugin family.
+- Partial matches such as `Frequency Shifter` ↔ `Full Bucket Frequency Shifter` are accepted.
+- If a project effect has no matching plugin, it is skipped and rendering continues.
+- If no VST arguments are supplied, all VST effects are ignored.
+
+VST effects are read from the audio plug-in chains of `.veg` files and preserved as `vstfx="Name"` options in the generated `.tved` file. Existing speed, pitch, multipitch, volume, and native audio effects still apply afterward.
+
+**Current limits:** VST2 hosting uses the included Windows host executables under Wine. VST3 files are registered and name-matched with `--modern-vst-plugin`, but VST3 audio DSP is not implemented yet. Some plugins fail under Wine (notably the installed IL Vocodex); such failures are logged and that effect is skipped.
 
 ```text
 video 2 0 3 clip in=2 x=880 y=40 w=360 h=202 opacity=0.9
@@ -263,6 +301,9 @@ Common options:
 - `--seek` — per-clip input seeking for media from all over a long file
 - `--music FILE` — replace all MP3/WAV music media with one file
 - `--enable-multipitch` — allow `multipitch=` audio clips
+- `--vst-plugin FILE` — bridge one Windows VST2 DLL
+- `--modern-vst-plugin FILE` — register a VST3 bundle/file for name matching
+- `--multiple-vsts [DIRS]` — scan current dir or comma-separated dirs for VSTs
 - `--no-audio`, `--keep`, `--print`
 
 ## Exporting a standalone shell script

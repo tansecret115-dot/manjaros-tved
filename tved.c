@@ -236,7 +236,8 @@ typedef struct {
     int media;                       /* video / audio */
     double in, speed, pitch, vol;
     char multipitch[256];             /* comma-separated semitone voices */
-    int audio_media_override;         /* preprocessed multipitch WAV, or -1 */
+    char vstfx[8][128]; int nvstfx;   /* audio VST effect names from a Vegas project */
+    int audio_media_override;         /* preprocessed audio WAV, or -1 */
     int has_rect; double x, y, w, h; /* placement on the canvas (project pixels) */
     double opacity; int flip, reverse; char blend[24];      /* flip: 1 horizontal, 2 vertical, 3 both */
     double hue, sat, bright, contrast; int invert, gray;  /* colour (kept for check/print; effects[] uses fx[]) */
@@ -988,6 +989,13 @@ static void parse_clip(Project *P, int ln, char **t, int n)
             applies = kind == K_AUDIO || both;
             ok = parse_multipitch_list(v, c.multipitch, sizeof c.multipitch);
         }
+        else if (!strcmp(k, "vstfx") || !strcmp(k, "vst")) {
+            applies = kind == K_AUDIO || both;
+            if (c.nvstfx < 8 && *v) {
+                snprintf(c.vstfx[c.nvstfx], sizeof c.vstfx[0], "%s", v);
+                c.nvstfx++;
+            } else ok = 0;
+        }
         else if (!strcmp(k, "vol")) { applies = kind == K_AUDIO || both; ok = parse_num(v, &c.vol) && c.vol >= 0; }
         else if (!strcmp(k, "volkey")) { applies = kind == K_AUDIO || both; ok = parse_key_list(v, c.vol_t, c.vol_v, &c.nvolk); }
         else if (!strcmp(k, "pitchkey")) { applies = kind == K_AUDIO || both; ok = parse_key_list(v, c.pitch_t, c.pitch_v, &c.npitchk); }
@@ -1495,6 +1503,10 @@ static void print_table(Project *P)
                 if (c->highpass) printf(" highpass %g", c->highpass);
                 if (c->crush) printf(" crush %g", c->crush);
                 if (c->multipitch[0]) printf(" multipitch %s", c->multipitch);
+                if (c->nvstfx) {
+                    printf(" vstfx");
+                    for (int v = 0; v < c->nvstfx; v++) printf("=%s", c->vstfx[v]);
+                }
             }
             if (c->opacity != 1) printf(" opacity %g", c->opacity);
             if (strcmp(c->blend, "normal")) printf(" blend %s", c->blend);
@@ -3940,6 +3952,245 @@ static void video_args(Str *c, const Opt *o)
     }
 }
 
+
+/* ------------------------------------------------------------- VST bridge */
+
+typedef struct {
+    char path[PATH_MAX];
+    char name[256];
+    char product[256];
+    char vendor[256];
+    int is_vst3, bits, modern;
+} VstPlugin;
+
+static VstPlugin g_vst[64];
+static int g_nvst = 0;
+
+static void path_stem_local(const char *in, char *out, size_t n)
+{
+    snprintf(out, n, "%s", in);
+    char *dot = strrchr(out, '.'), *slash = strrchr(out, '/');
+    if (dot && (!slash || dot > slash)) *dot = 0;
+}
+
+static void win_path(const char *in, char *out, size_t n)
+{
+    char ap[PATH_MAX];
+    abs_path(in, ap, sizeof ap);
+    if (ap[0] == '/') snprintf(out, n, "Z:%s", ap);
+    else snprintf(out, n, "%s", ap);
+    for (char *p = out; *p; p++) if (*p == '/') *p = '\\';
+}
+
+static int pe_bits(const char *path)
+{
+    FILE *f = fopen(path, "rb");
+    if (!f) return 32;
+    unsigned char b[0x40];
+    if (fread(b, 1, sizeof b, f) != sizeof b) { fclose(f); return 32; }
+    fclose(f);
+    if (b[0] != 'M' || b[1] != 'Z') return 32;
+    uint32_t off = (uint32_t)b[0x3c] | ((uint32_t)b[0x3d] << 8) | ((uint32_t)b[0x3e] << 16) | ((uint32_t)b[0x3f] << 24);
+    if (off + 6 > 0x1000) return 32;
+    f = fopen(path, "rb");
+    if (!f) return 32;
+    if (fseek(f, (long)off, SEEK_SET) != 0 || fread(b, 1, 6, f) != 6) { fclose(f); return 32; }
+    fclose(f);
+    if (b[0] != 'P' || b[1] != 'E' || b[2] || b[3]) return 32;
+    unsigned m = b[4] | (b[5] << 8);
+    return m == 0x8664 ? 64 : 32;
+}
+
+static int vst_host_path(int bits, char *out, size_t n)
+{
+    const char *env = getenv(bits == 64 ? "TVED_VSTHOST64" : "TVED_VSTHOST32");
+    if (env && *env) { snprintf(out, n, "%s", env); return 1; }
+    char exe[PATH_MAX];
+    ssize_t k = readlink("/proc/self/exe", exe, sizeof exe - 1);
+    if (k > 0) {
+        exe[k] = 0;
+        char *slash = strrchr(exe, '/');
+        if (slash) {
+            *slash = 0;
+            snprintf(out, n, "%s/vsthost%d.exe", exe, bits);
+            if (access(out, X_OK) == 0) return 1;
+        }
+    }
+    snprintf(out, n, "./vsthost%d.exe", bits);
+    if (access(out, X_OK) == 0) return 1;
+    snprintf(out, n, "/home/beebo/tved/vsthost%d.exe", bits);
+    return access(out, X_OK) == 0;
+}
+
+static void vst_add(const char *path, int modern)
+{
+    if (g_nvst >= 64 || !path || !*path) return;
+    char ap[PATH_MAX];
+    abs_path(path, ap, sizeof ap);
+    for (int i = 0; i < g_nvst; i++) if (!strcmp(g_vst[i].path, ap)) return;
+    VstPlugin *v = &g_vst[g_nvst];
+    memset(v, 0, sizeof *v);
+    snprintf(v->path, sizeof v->path, "%s", ap);
+    v->modern = modern;
+    v->is_vst3 = modern || ends_with_ci(ap, ".vst3");
+    const char *base = strrchr(ap, '/');
+    path_stem_local(base ? base + 1 : ap, v->name, sizeof v->name);
+    v->bits = v->is_vst3 ? 64 : pe_bits(ap);
+
+    if (v->is_vst3) {
+        char mi[PATH_MAX];
+        snprintf(mi, sizeof mi, "%s/Contents/Resources/moduleinfo.json", ap);
+        FILE *f = fopen(mi, "r");
+        if (!f) {
+            /* a .vst3 file inside a bundle */
+            char tmp[PATH_MAX];
+            snprintf(tmp, sizeof tmp, "%s", ap);
+            char *slash = strrchr(tmp, '/');
+            if (slash) { *slash = 0; }
+            snprintf(mi, sizeof mi, "%s/../Resources/moduleinfo.json", tmp);
+            f = fopen(mi, "r");
+        }
+        if (f) {
+            char line[1024];
+            while (fgets(line, sizeof line, f)) {
+                char *q = strstr(line, "\"Name\"");
+                if (!q) continue;
+                q = strchr(q, ':');
+                if (!q) continue;
+                q = strchr(q, '"');
+                if (!q) continue;
+                char *e = strchr(q + 1, '"');
+                if (!e) continue;
+                *e = 0;
+                snprintf(v->name, sizeof v->name, "%s", q + 1);
+                break;
+            }
+            fclose(f);
+        }
+    } else {
+        char host[PATH_MAX];
+        if (v->bits && vst_host_path(v->bits, host, sizeof host)) {
+            char wp[PATH_MAX];
+            win_path(ap, wp, sizeof wp);
+            Str cmd = {0};
+            sa(&cmd, "timeout 20 env WINEDEBUG=-all wine ");
+            shq(&cmd, host);
+            sa(&cmd, " "); shq(&cmd, wp);
+            sa(&cmd, " --info 2>/dev/null");
+            FILE *p = popen(cmd.s, "r");
+            sfree(&cmd);
+            if (p) {
+                char line[512];
+                while (fgets(line, sizeof line, p)) {
+                    char *eq = strchr(line, '=');
+                    if (!eq) continue;
+                    *eq = 0;
+                    char *val = eq + 1;
+                    size_t l = strlen(val);
+                    while (l && (val[l - 1] == '\n' || val[l - 1] == '\r')) val[--l] = 0;
+                    if (!strcmp(line, "name") && *val) snprintf(v->name, sizeof v->name, "%s", val);
+                    else if (!strcmp(line, "product") && *val) snprintf(v->product, sizeof v->product, "%s", val);
+                    else if (!strcmp(line, "vendor") && *val) snprintf(v->vendor, sizeof v->vendor, "%s", val);
+                }
+                pclose(p);
+            }
+        }
+    }
+    if (!v->name[0]) {
+        const char *base = strrchr(ap, '/');
+        path_stem_local(base ? base + 1 : ap, v->name, sizeof v->name);
+    }
+    g_nvst++;
+    fprintf(stderr, "tved: VST %s: %s (%s)\n", v->is_vst3 ? "VST3" : "VST2",
+            v->name, v->path);
+}
+
+static void vst_scan_path(const char *path)
+{
+    struct stat st;
+    if (stat(path, &st) != 0) return;
+    if (S_ISDIR(st.st_mode)) {
+        if (ends_with_ci(path, ".vst3")) { vst_add(path, 1); return; }
+        DIR *d = opendir(path);
+        if (!d) return;
+        struct dirent *de;
+        while ((de = readdir(d))) {
+            if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
+            char p[PATH_MAX];
+            snprintf(p, sizeof p, "%s/%s", path, de->d_name);
+            if (ends_with_ci(de->d_name, ".dll") || ends_with_ci(de->d_name, ".vst3"))
+                vst_add(p, ends_with_ci(de->d_name, ".vst3"));
+            else {
+                struct stat s2;
+                if (stat(p, &s2) == 0 && S_ISDIR(s2.st_mode)) vst_scan_path(p);
+            }
+        }
+        closedir(d);
+    } else if (S_ISREG(st.st_mode)) {
+        if (ends_with_ci(path, ".dll")) vst_add(path, 0);
+        else if (ends_with_ci(path, ".vst3")) vst_add(path, 1);
+    }
+}
+
+static void vst_add_list(const char *arg)
+{
+    if (!arg || !*arg) { vst_scan_path("."); return; }
+    char tmp[PATH_MAX];
+    snprintf(tmp, sizeof tmp, "%s", arg);
+    for (char *p = tmp; p && *p; ) {
+        char *comma = strchr(p, ',');
+        if (comma) *comma = 0;
+        vst_scan_path(*p ? p : ".");
+        if (!comma) break;
+        p = comma + 1;
+    }
+}
+
+static char *vst_norm(const char *s, char *out, size_t n)
+{
+    size_t k = 0;
+    for (; *s && k + 1 < n; s++) {
+        unsigned char c = (unsigned char)tolower((unsigned char)*s);
+        if (isalnum(c)) out[k++] = (char)c;
+    }
+    out[k] = 0;
+    for (;;) {
+        char *p = strstr(out, "demo");
+        if (!p) break;
+        memmove(p, p + 4, strlen(p + 4) + 1);
+    }
+    for (;;) {
+        char *p = strstr(out, "oldversion");
+        if (!p) break;
+        memmove(p, p + 10, strlen(p + 10) + 1);
+    }
+    return out;
+}
+
+static int vst_match(const char *effect)
+{
+    if (!effect || !*effect) return -1;
+    char e[256];
+    vst_norm(effect, e, sizeof e);
+    if (!e[0]) return -1;
+    if (!strcmp(e, "effect") || !strcmp(e, "orangevocoder")) strcpy(e, "orangevocoder");
+    for (int i = 0; i < g_nvst; i++) {
+        char p[256];
+        vst_norm(g_vst[i].name, p, sizeof p);
+        if (!p[0] && g_vst[i].product[0]) vst_norm(g_vst[i].product, p, sizeof p);
+        if (!p[0]) continue;
+        if (!strcmp(p, e)) return i;
+        if (!strcmp(p, "effect") || !strcmp(p, "orangevocoder")) {
+            if (!strcmp(e, "orangevocoder") || !strcmp(e, "effect")) return i;
+        }
+        if ((!strcmp(p, "ilvocodex") || !strcmp(p, "vocodex")) &&
+            (!strcmp(e, "ilvocodex") || !strcmp(e, "vocodex"))) return i;
+        size_t a = strlen(p), b = strlen(e);
+        if (a >= 8 && b >= 8 && (strstr(p, e) || strstr(e, p))) return i;
+    }
+    return -1;
+}
+
 static void input_args(Str *c, Project *P, InSpec *ins, int n)
 {
     for (int i = 0; i < n; i++) {
@@ -3988,9 +4239,179 @@ static int mkdir_p(const char *d)
 }
 
 
-/* ------------------------------------------------------- multipitch support */
+/* ------------------------------------------------------- audio preprocessing */
 
 typedef struct { int src; char list[256]; int out; } MpCache;
+typedef struct { int src; char key[256]; int out; } VstCache;
+
+static int fx_dir(Opt *o, const char *outdir, char *dir, size_t n, int *made)
+{
+    *made = 0;
+    if (outdir) { snprintf(dir, n, "%s", outdir); return 1; }
+    if (o->mpdir[0]) { snprintf(dir, n, "%s", o->mpdir); return 1; }
+    const char *td = getenv("TMPDIR");
+    snprintf(dir, n, "%s/tved-audiofx.XXXXXX", td && td[0] ? td : "/tmp");
+    if (!mkdtemp(dir)) {
+        fprintf(stderr, "tved: can't create an audio effects directory: %s\n", strerror(errno));
+        return 0;
+    }
+    *made = 1;
+    snprintf(o->mpdir, sizeof o->mpdir, "%s", dir);
+    return 1;
+}
+
+/* ------------------------------------------------------- VST audio bridge */
+
+static int vst_process_clip(Project *P, Clip *c, int *plug, int np, const char *dir,
+                            const char *relprefix, int *idx)
+{
+    char inwav[PATH_MAX], finalwav[PATH_MAX] = "", fname[64];
+    int src = audio_media_of(c);
+    if (src < 0 || src >= P->nm || !P->m[src].has_a) return 0;
+    int n = ++*idx;
+    snprintf(inwav, sizeof inwav, "%s/vst_in_%03d.wav", dir, n);
+    Str cmd = {0};
+    sa(&cmd, "ffmpeg -y -hide_banner -loglevel error -nostdin -i ");
+    shq(&cmd, P->m[src].path);
+    sa(&cmd, " -map 0:a:0 -vn -ac 2 -ar %d -c:a pcm_s16le ", P->ar);
+    shq(&cmd, inwav);
+    int rc = run(cmd.s);
+    sfree(&cmd);
+    if (rc) {
+        fprintf(stderr, "tved: VST: could not extract audio from %s\n", P->m[src].path);
+        unlink(inwav);
+        return 0;
+    }
+    char cur[PATH_MAX];
+    snprintf(cur, sizeof cur, "%s", inwav);
+    int ok = 0;
+    for (int k = 0; k < np; k++) {
+        VstPlugin *v = &g_vst[plug[k]];
+        if (v->is_vst3) continue;
+        char host[PATH_MAX], wp[PATH_MAX], wi[PATH_MAX], wo[PATH_MAX], out[PATH_MAX];
+        if (!vst_host_path(v->bits, host, sizeof host)) {
+            fprintf(stderr, "tved: VST: no %d-bit host for %s\n", v->bits, v->name);
+            break;
+        }
+        snprintf(out, sizeof out, "%s/vst_%03d_%02d.wav", dir, n, k);
+        win_path(v->path, wp, sizeof wp);
+        win_path(cur, wi, sizeof wi);
+        win_path(out, wo, sizeof wo);
+        Str vc = {0};
+        sa(&vc, "timeout 30 env WINEDEBUG=-all wine ");
+        shq(&vc, host);
+        sa(&vc, " "); shq(&vc, wp);
+        sa(&vc, " "); shq(&vc, wi);
+        sa(&vc, " "); shq(&vc, wo);
+        sa(&vc, " %d", P->ar);
+        rc = run(vc.s);
+        sfree(&vc);
+        struct stat vstst;
+        if (rc || stat(out, &vstst) != 0 || vstst.st_size <= 44) {
+            fprintf(stderr, "tved: VST: %s failed on %s (exit %d); continuing\n", v->name, P->m[src].path, rc);
+            unlink(out);
+            break;
+        }
+        if (strcmp(cur, inwav)) unlink(cur);
+        snprintf(cur, sizeof cur, "%s", out);
+        snprintf(finalwav, sizeof finalwav, "%s", out);
+        ok = 1;
+    }
+    if (strcmp(cur, inwav)) { /* keep the final file; remove the extraction input */
+        unlink(inwav);
+    }
+    if (!ok || !finalwav[0]) {
+        unlink(inwav);
+        return 0;
+    }
+    snprintf(fname, sizeof fname, "vst_%03d.wav", n);
+    char moved[PATH_MAX];
+    snprintf(moved, sizeof moved, "%s/%s", dir, fname);
+    if (strcmp(finalwav, moved) != 0) rename(finalwav, moved);
+    P->m = xrealloc(P->m, sizeof(Media) * (size_t)(P->nm + 1));
+    Media *nm = &P->m[P->nm];
+    memset(nm, 0, sizeof *nm);
+    snprintf(nm->name, sizeof nm->name, "__vst_%d", n);
+    if (relprefix) snprintf(nm->path, sizeof nm->path, "%s/%s", relprefix, fname);
+    else snprintf(nm->path, sizeof nm->path, "%s/%s", dir, fname);
+    nm->dur = P->m[src].dur;
+    nm->probed = 1;
+    nm->has_a = 1;
+    nm->used = 1;
+    int out = P->nm++;
+    c->audio_media_override = out;
+    return 1;
+}
+
+static int prepare_vstfx(Project *P, Opt *o, const char *outdir, const char *relprefix)
+{
+    if (o->no_audio || g_nvst == 0) return 1;
+    int needed = 0;
+    for (int i = 0; i < P->nc; i++) {
+        Clip *c = &P->c[i];
+        if (c->kind != K_AUDIO && c->kind != K_VIDEO) continue;
+        for (int k = 0; k < c->nvstfx; k++) if (vst_match(c->vstfx[k]) >= 0) { needed = 1; break; }
+        if (needed) break;
+    }
+    if (!needed) return 1;
+    double fx_start = o->from > 0 ? o->from : 0;
+    double fx_end = o->to > 0 ? o->to : project_end(P);
+
+    char dir[PATH_MAX];
+    int made = 0;
+    if (!fx_dir(o, outdir, dir, sizeof dir, &made)) return 1;
+
+    VstCache *cache = calloc((size_t)(P->nc + 1), sizeof *cache);
+    int ncache = 0, idx = 0, done = 0;
+    for (int i = 0; i < P->nc; i++) {
+        Clip *c = &P->c[i];
+        if ((c->kind != K_AUDIO && c->kind != K_VIDEO) || c->nvstfx == 0) continue;
+        if (c->start + c->len <= fx_start || c->start >= fx_end) continue;
+        int plug[8], np = 0;
+        char key[256] = "";
+        for (int k = 0; k < c->nvstfx && np < 8; k++) {
+            int m = vst_match(c->vstfx[k]);
+            if (m < 0) continue;
+            if (g_vst[m].is_vst3) {
+                static int warned_vst3;
+                if (!warned_vst3) {
+                    fprintf(stderr, "tved: VST3 DSP is not implemented yet; matching only (%s)\n", g_vst[m].name);
+                    warned_vst3 = 1;
+                }
+                continue;
+            }
+            int dup = 0;
+            for (int z = 0; z < np; z++) if (plug[z] == m) dup = 1;
+            if (!dup) plug[np++] = m;
+            char part[32];
+            snprintf(part, sizeof part, "%s%d", np > 1 ? "," : "", m);
+            strncat(key, part, sizeof key - strlen(key) - 1);
+        }
+        if (!np) continue;
+        int src = c->media;
+        char fullkey[300];
+        snprintf(fullkey, sizeof fullkey, "%d:%s", src, key);
+        int found = -2;
+        for (int k = 0; k < ncache; k++) if (cache[k].src == src && !strcmp(cache[k].key, key)) { found = cache[k].out; break; }
+        if (found >= 0) { c->audio_media_override = found; continue; }
+        if (found == -1) continue;
+        int out = -1;
+        if (vst_process_clip(P, c, plug, np, dir, relprefix, &idx)) {
+            out = c->audio_media_override;
+            done++;
+        }
+        cache[ncache].src = src;
+        snprintf(cache[ncache].key, sizeof cache[ncache].key, "%s", key);
+        cache[ncache].out = out;
+        ncache++;
+    }
+    free(cache);
+    if (done) fprintf(stderr, "tved: VST bridge processed %d clip(s)\n", done);
+    (void)made;
+    return 1;
+}
+
+/* ------------------------------------------------------- multipitch support */
 
 static void mp_cleanup(Opt *o)
 {
@@ -4097,25 +4518,14 @@ static int prepare_multipitch(Project *P, Opt *o, const char *outdir, const char
 
     char dir[PATH_MAX];
     int made = 0;
-    if (outdir) {
-        snprintf(dir, sizeof dir, "%s", outdir);
-    } else {
-        const char *td = getenv("TMPDIR");
-        snprintf(dir, sizeof dir, "%s/tved-multipitch.XXXXXX", td && td[0] ? td : "/tmp");
-        if (!mkdtemp(dir)) {
-            fprintf(stderr, "tved: can't create a multipitch work directory: %s\n", strerror(errno));
-            return 0;
-        }
-        made = 1;
-        snprintf(o->mpdir, sizeof o->mpdir, "%s", dir);
-    }
+    if (!fx_dir(o, outdir, dir, sizeof dir, &made)) return 1;
 
     MpCache *cache = calloc((size_t)(P->nc + 1), sizeof *cache);
     int ncache = 0, idx = 0, ok = 1;
     for (int i = 0; i < P->nc && ok; i++) {
         Clip *c = &P->c[i];
         if (!c->multipitch[0] || (c->kind != K_AUDIO && c->kind != K_VIDEO)) continue;
-        int src = c->media;
+        int src = audio_media_of(c);
         if (src < 0 || src >= P->nm) {
             fprintf(stderr, "tved: multipitch clip has no media source\n");
             ok = 0;
@@ -4251,6 +4661,7 @@ static int render(Project *P, Opt *o)
     from = floor(from * P->fps + 1e-6) / P->fps;
     to = ceil(to * P->fps - 1e-3) / P->fps;
     if (to - from < 1.0 / P->fps) { fprintf(stderr, "tved: nothing to render (%.3f-%.3f s)\n", from, to); return 1; }
+    if (!prepare_vstfx(P, o, NULL, NULL)) return 1;
     if (!prepare_multipitch(P, o, NULL, NULL)) return 1;
     char work[2100];
     snprintf(work, sizeof work, "%s.parts", o->out);
@@ -4517,6 +4928,7 @@ static int export_sh(Project *P, Opt *o, const char *script_path, const char *la
         return 1;
     }
 
+    if (!prepare_vstfx(P, o, auxabs, "tved-export-files")) return 1;
     if (!prepare_multipitch(P, o, auxabs, "tved-export-files")) {
         Str rm = {0};
         sa(&rm, "rm -rf "); shq(&rm, stage); run(rm.s); sfree(&rm);
@@ -4797,6 +5209,7 @@ typedef struct {
     long media_id;
     char name[512];                      /* source name; after import: the file path */
     char orig[512];
+    char vstfx[8][128]; int nvstfx;      /* custom VST audio effects on this event */
     VKey *pc; int npc, pcw, pch;
     VFx *fx; int nfx;
     int seq;                             /* file order, for stable sorts */
@@ -6127,9 +6540,32 @@ static void parse_vfx_one(const uint8_t *b, size_t bl, VFx *v)
 }
 
 /* Audio plug-in chain: find Sony Pitch Shift (and the common neutral plug-ins) in the b66a95ce chunk. */
+static void vst_extract_names(const uint8_t *b, size_t bl, VEv *e)
+{
+    for (size_t q = 0; q + 20 < bl; q += 2) {
+        uint32_t n = rd32(b + q);
+        if (n < 4 || n > 512 || (n & 1) || q + 4 + n + 16 > bl) continue;
+        char name[128];
+        u16_to_utf8(b + q + 4, n, name, sizeof name);
+        if (!name[0] || !strcmp(name, "Empty Graph")) continue;
+        int good = 1;
+        for (const char *p = name; *p; p++)
+            if ((unsigned char)*p < 0x20 || (unsigned char)*p > 0x7e) { good = 0; break; }
+        if (!good) continue;
+        char guid[37];
+        guid_str(b + q + 4 + n, guid);
+        size_t gl = strlen(guid);
+        if (gl < 12 || strcmp(guid + gl - 12, "0007e95d36fa")) continue;
+        int dup = 0;
+        for (int i = 0; i < e->nvstfx; i++) if (!strcmp(e->vstfx[i], name)) dup = 1;
+        if (!dup && e->nvstfx < 8) snprintf(e->vstfx[e->nvstfx++], sizeof e->vstfx[0], "%s", name);
+    }
+}
+
 static void parse_afx_chain_tved(const uint8_t *b, size_t bl, VEv *e)
 {
     static const char *PITCH_GUID = "ed1b4100-93be-11d0-aebc-00a0c9053912";
+    vst_extract_names(b, bl, e);
     for (size_t i = 0; i + 24 <= bl; i++) {
         if (rd32(b + i + 16) != 0) continue;
         uint32_t nl = rd32(b + i + 20);
@@ -7754,6 +8190,7 @@ static char *veg_to_tved(const char *vegfile, VegOpt *O)
         if (fabs(avol - 1) > 1e-6) sa(&alines, " vol=%.6f", avol);
         if (e->fade_in > 1e-6) sa(&alines, " fadein=%.6f,%s", e->fade_in, fade_curve_name(e->fade_in_curve));
         if (e->fade_out > 1e-6) sa(&alines, " fadeout=%.6f,%s", e->fade_out, fade_curve_name(e->fade_out_curve));
+        for (int v = 0; v < e->nvstfx; v++) { sa(&alines, " vstfx="); quote_tved(&alines, e->vstfx[v]); }
         sa(&alines, "\n");
     }
     Str out = {0};
@@ -7900,6 +8337,12 @@ static int pull_veg_opts(int argc, char **argv, int from, VegOpt *O)
         else if (!strcmp(a, "--no-fx")) O->no_fx = 1;
         else if (!strcmp(a, "--enable-extra-keyframes")) O->extra_keyframes = 1;
         else if (!strcmp(a, "--enable-multipitch")) g_multipitch_enabled = 1;
+        else if (!strcmp(a, "--vst-plugin")) { TAKE(); vst_add(argv[i], 0); }
+        else if (!strcmp(a, "--modern-vst-plugin")) { TAKE(); vst_add(argv[i], 1); }
+        else if (!strcmp(a, "--multiple-vsts")) {
+            if (v && v[0] != '-') { vst_add_list(v); i++; }
+            else vst_add_list("");
+        }
         else {
             if (!strcmp(a, "--no-audio")) O->no_audio = 1;   /* also a render option: keep it */
             argv[w++] = argv[i];
@@ -8063,6 +8506,9 @@ static void usage(void)
          "  --no-speed --no-cutoff --no-pancrop --no-track-shadow --no-generators --no-fx --no-video --no-rubberband\n"
          "  --enable-extra-keyframes  split animated OFX effects into interpolated clip segments\n"
          "  --enable-multipitch       allow multipitch= audio clips (finds or downloads multipitch)\n"
+         "  --vst-plugin DLL          bridge one VST2 plugin to matching Vegas audio clips\n"
+         "  --modern-vst-plugin FILE  register a VST3 plugin (metadata/match; DSP pending)\n"
+         "  --multiple-vsts [DIRS]    scan current dir or comma-separated dirs for VSTs\n"
          "  --fx-clip N=EFFECT[=VALUE]  extra effect on video clip N (tv wavev invert gray hue sat punch ...)\n"
          "  --last-in-front  --blend TRACK=MODE  --font FILE  --coord WxH  --time-unit N (default 1e7)\n"
          "\n"
@@ -8105,6 +8551,7 @@ static void usage(void)
          "  vol    volume (1 = unchanged)              volkey=T,V;T,V  animated audio gain\n"
          "  pitchkey=T,S;T,S  animated pitch in semitones (smooth with pitch rubberband)\n"
          "  multipitch=S1,S2,...  multi-voice pitch mix (needs --enable-multipitch)\n"
+         "  vstfx=\"NAME\"  audio-side VST effect marker (needs --vst-plugin)\n"
          "  x y w h  where the clip's frame goes (default: the whole frame). The picture is fitted\n"
          "         inside keeping its shape; the rest is see-through, so lower tracks show\n"
          "  win    Pan/Crop like Vegas: the part of the source to show, centre x,y and width,height\n"
@@ -8221,6 +8668,12 @@ static int parse_opts(Opt *o, Project *P, int argc, char **argv, int i)
         else if (!strcmp(a, "--keep")) o->keep = 1;
         else if (!strcmp(a, "--print")) o->print_only = 1;
         else if (!strcmp(a, "--enable-multipitch")) g_multipitch_enabled = 1;
+        else if (!strcmp(a, "--vst-plugin")) { NEEDV(); vst_add(v, 0); }
+        else if (!strcmp(a, "--modern-vst-plugin")) { NEEDV(); vst_add(v, 1); }
+        else if (!strcmp(a, "--multiple-vsts")) {
+            if (v && v[0] != '-') { vst_add_list(v); i++; }
+            else vst_add_list("");
+        }
         else { fprintf(stderr, "tved: unknown option %s (see `tved help`)\n", a); return 0; }
         continue;
 bad:
