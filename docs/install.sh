@@ -258,6 +258,23 @@ else
 fi
 ok "installed $BIN_DIR/tved"
 
+# Optional Windows VST hosts. These are small self-contained executables used
+# by --vst-plugin / --modern-vst-plugin / --multiple-vsts. A failure here only
+# disables VST bridging; the main tved binary is already installed.
+RAW_BASE="${RAW_URL%/*}"
+for host in vsthost32.exe vsthost64.exe vst3host64.exe; do
+  if fetch "$RAW_BASE/$host" "$TMP/$host" 2>/dev/null; then
+    if [ "$USE_SUDO" -eq 1 ]; then
+      sudo install -m 0755 "$TMP/$host" "$BIN_DIR/$host"
+    else
+      install -m 0755 "$TMP/$host" "$BIN_DIR/$host"
+    fi
+    ok "installed $BIN_DIR/$host"
+  else
+    warn "could not download $host; VST bridging may be unavailable"
+  fi
+done
+
 if [ "$WRITE_UPDATER" -eq 1 ]; then
   cat > "$TMP/tved-update" <<'UPDATER'
 #!/usr/bin/env bash
