@@ -1621,11 +1621,58 @@ static void detect_ffmpeg(void)
     pclose(f);
 }
 
+static int mp_cache_dir(char *out, size_t n)
+{
+    const char *xdg = getenv("XDG_CACHE_HOME");
+    if (xdg && *xdg) { snprintf(out, n, "%s/tved", xdg); return 1; }
+    const char *home = getenv("HOME");
+    if (home && *home) { snprintf(out, n, "%s/.cache/tved", home); return 1; }
+    snprintf(out, n, "/tmp/tved-cache-%ld", (long)getuid());
+    return 1;
+}
+
+static int mp_mkdir_p(const char *path)
+{
+    char tmp[PATH_MAX];
+    snprintf(tmp, sizeof tmp, "%s", path);
+    size_t len = strlen(tmp);
+    if (!len) return 0;
+    for (size_t i = 1; i <= len; i++) {
+        if (tmp[i] == '/' || tmp[i] == 0) {
+            char c = tmp[i];
+            tmp[i] = 0;
+            if (tmp[0] && mkdir(tmp, 0755) != 0 && errno != EEXIST) return 0;
+            tmp[i] = c;
+        }
+    }
+    return 1;
+}
+
 static int mp_executable(const char *p)
 {
     if (!p || !*p) return 0;
     struct stat st;
     return stat(p, &st) == 0 && S_ISREG(st.st_mode) && access(p, X_OK) == 0;
+}
+
+static int mp_find_cmd(const char *name, char *out, size_t n)
+{
+    const char *path = getenv("PATH");
+    if (!path) return 0;
+    for (const char *p = path;;) {
+        const char *q = strchr(p, ':');
+        size_t len = q ? (size_t)(q - p) : strlen(p);
+        char cand[PATH_MAX];
+        if (len == 0) snprintf(cand, sizeof cand, "./%s", name);
+        else snprintf(cand, sizeof cand, "%.*s/%s", (int)len, p, name);
+        if (mp_executable(cand)) {
+            snprintf(out, n, "%s", cand);
+            return 1;
+        }
+        if (!q) break;
+        p = q + 1;
+    }
+    return 0;
 }
 
 static int find_multipitch(void)
@@ -1668,6 +1715,15 @@ static int find_multipitch(void)
                 snprintf(g_multipitch_bin, sizeof g_multipitch_bin, "%s", cand);
                 return 1;
             }
+        }
+    }
+
+    char cache[PATH_MAX];
+    if (mp_cache_dir(cache, sizeof cache)) {
+        snprintf(cand, sizeof cand, "%s/multipitch", cache);
+        if (mp_executable(cand)) {
+            snprintf(g_multipitch_bin, sizeof g_multipitch_bin, "%s", cand);
+            return 1;
         }
     }
 
@@ -3945,6 +4001,79 @@ static void mp_cleanup(Opt *o)
     o->mpdir[0] = 0;
 }
 
+static const char *MP_URL = "https://file.garden/aTXso15ukD3mnuPI/multipitch";
+
+static int download_multipitch(void)
+{
+    char dir[PATH_MAX], final[PATH_MAX], tmp[PATH_MAX];
+    mp_cache_dir(dir, sizeof dir);
+    if (!mp_mkdir_p(dir)) {
+        fprintf(stderr, "tved: could not create multipitch cache directory %s: %s\n", dir, strerror(errno));
+        return 0;
+    }
+    Str c = {0};
+
+    snprintf(final, sizeof final, "%s/multipitch", dir);
+    snprintf(tmp, sizeof tmp, "%s/.multipitch.%ld.part", dir, (long)getpid());
+
+    char curl[PATH_MAX], wget[PATH_MAX];
+    int has_curl = mp_find_cmd("curl", curl, sizeof curl);
+    int has_wget = mp_find_cmd("wget", wget, sizeof wget);
+    if (!has_curl && !has_wget) {
+        fprintf(stderr, "tved: curl or wget is required to download multipitch;\n"
+                        "      set TVED_MULTIPITCH to a local binary instead.\n");
+        return 0;
+    }
+
+    int rc = 1;
+    if (has_curl) {
+        shq(&c, curl);
+        sa(&c, " -fLsS --connect-timeout 20 --max-time 180 --retry 2 -o ");
+        shq(&c, tmp);
+        sa(&c, " "); shq(&c, MP_URL);
+        rc = run(c.s);
+        sfree(&c);
+    }
+    if (rc && has_wget) {
+        shq(&c, wget);
+        sa(&c, " -q --tries=2 --timeout=20 -O ");
+        shq(&c, tmp);
+        sa(&c, " "); shq(&c, MP_URL);
+        rc = run(c.s);
+        sfree(&c);
+    }
+    if (rc) {
+        unlink(tmp);
+        fprintf(stderr, "tved: could not download multipitch from %s\n"
+                        "      (curl and wget both failed); set TVED_MULTIPITCH to a local binary.\n", MP_URL);
+        return 0;
+    }
+
+    struct stat st;
+    if (stat(tmp, &st) != 0 || st.st_size < 1000000) {
+        unlink(tmp);
+        fprintf(stderr, "tved: downloaded multipitch is empty or too small\n");
+        return 0;
+    }
+    FILE *f = fopen(tmp, "rb");
+    unsigned char magic[4] = {0};
+    int elf = f && fread(magic, 1, 4, f) == 4 && !memcmp(magic, "\x7f" "ELF", 4);
+    if (f) fclose(f);
+    if (!elf) {
+        unlink(tmp);
+        fprintf(stderr, "tved: downloaded multipitch is not a Linux ELF executable\n");
+        return 0;
+    }
+    if (chmod(tmp, 0755) != 0 || rename(tmp, final) != 0) {
+        unlink(tmp);
+        fprintf(stderr, "tved: could not install downloaded multipitch at %s: %s\n", final, strerror(errno));
+        return 0;
+    }
+    snprintf(g_multipitch_bin, sizeof g_multipitch_bin, "%s", final);
+    fprintf(stderr, "tved: downloaded multipitch to %s\n", final);
+    return 1;
+}
+
 /* Preprocess whole audio sources into WAV files with the external multipitch tool.
  * A processed media entry is appended and only the audio side of a clip is redirected;
  * av clips keep their original video source. */
@@ -3962,9 +4091,8 @@ static int prepare_multipitch(Project *P, Opt *o, const char *outdir, const char
         return 0;
     }
     if (!find_multipitch()) {
-        fprintf(stderr, "tved: multipitch tool not found. Put a 'multipitch' executable in PATH,\n"
-                        "      set TVED_MULTIPITCH=/path/to/multipitch, or install it next to tved.\n");
-        return 0;
+        fprintf(stderr, "tved: multipitch tool not found; downloading it...\n");
+        if (!download_multipitch()) return 0;
     }
 
     char dir[PATH_MAX];
@@ -7934,7 +8062,7 @@ static void usage(void)
          "  --size WxH --fps N --ar HZ (default: the project's own)   --limit SEC  --src-offset SEC\n"
          "  --no-speed --no-cutoff --no-pancrop --no-track-shadow --no-generators --no-fx --no-video --no-rubberband\n"
          "  --enable-extra-keyframes  split animated OFX effects into interpolated clip segments\n"
-         "  --enable-multipitch       allow multipitch= audio clips (finds ./multipitch or $TVED_MULTIPITCH)\n"
+         "  --enable-multipitch       allow multipitch= audio clips (finds or downloads multipitch)\n"
          "  --fx-clip N=EFFECT[=VALUE]  extra effect on video clip N (tv wavev invert gray hue sat punch ...)\n"
          "  --last-in-front  --blend TRACK=MODE  --font FILE  --coord WxH  --time-unit N (default 1e7)\n"
          "\n"

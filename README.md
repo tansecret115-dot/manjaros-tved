@@ -120,7 +120,7 @@ audio 2 0 4 clip multipitch=-12,0,12
 ./tved render project.tved -o out.mp4 --enable-multipitch
 ```
 
-tved looks for `multipitch` next to its own executable, in `PATH`, in common install locations, and at `~/IronVideo/editor/multipitch`. Override it with `TVED_MULTIPITCH=/path/to/multipitch`. The source audio is preprocessed once per source/voice list, so a long source can take a while.
+tved looks for `multipitch` next to its own executable, in `PATH`, in common install locations, and at `~/IronVideo/editor/multipitch`. If it is not found, tved downloads it into `~/.cache/tved/multipitch`; if that download fails, rendering stops with an error. Override the search with `TVED_MULTIPITCH=/path/to/multipitch`. The source audio is preprocessed once per source/voice list, so a long source can take a while.
 
 ```text
 video 2 0 3 clip in=2 x=880 y=40 w=360 h=202 opacity=0.9
