@@ -235,6 +235,8 @@ typedef struct {
     double start, len;
     int media;                       /* video / audio */
     double in, speed, pitch, vol;
+    char multipitch[256];             /* comma-separated semitone voices */
+    int audio_media_override;         /* preprocessed multipitch WAV, or -1 */
     int has_rect; double x, y, w, h; /* placement on the canvas (project pixels) */
     double opacity; int flip, reverse; char blend[24];      /* flip: 1 horizontal, 2 vertical, 3 both */
     double hue, sat, bright, contrast; int invert, gray;  /* colour (kept for check/print; effects[] uses fx[]) */
@@ -346,6 +348,8 @@ static void resolve_path(Project *P, const char *in, char *out, size_t outsz)
     else n = snprintf(out, outsz, "%.1000s/%.1000s", P->dir, in);
     if (n < 0 || (size_t)n >= outsz) { fprintf(stderr, "tved: path too long: %s\n", in); exit(1); }
 }
+
+static int parse_multipitch_list(const char *s, char *out, size_t n);
 
 static int parse_list(const char *s, double *v, int min, int max)
 {
@@ -942,6 +946,7 @@ static void parse_clip(Project *P, int ln, char **t, int n)
     Clip c;
     memset(&c, 0, sizeof c);
     c.kind = kind; c.line = ln; c.speed = 1; c.vol = 1; c.opacity = 1; c.size = 48; c.media = -1;
+    c.audio_media_override = -1;
     c.sat = 1; c.contrast = 1; c.swirl_r = 1; c.pinch_r = 1;
     c.fadein_curve = c.fadeout_curve = kind == K_AUDIO ? 1 : 4;
     strcpy(c.blend, "normal");
@@ -979,6 +984,10 @@ static void parse_clip(Project *P, int ln, char **t, int n)
         else if (!strcmp(k, "speed")) { applies = isav; ok = parse_num(v, &c.speed) && c.speed > 0; }
         else if (!strcmp(k, "reverse")) { applies = isav; ok = parse_num(v, &d) && (d == 0 || d == 1); c.reverse = d != 0; }
         else if (!strcmp(k, "pitch")) { applies = kind == K_AUDIO || both; ok = parse_num(v, &c.pitch) && fabs(c.pitch) <= 60; }
+        else if (!strcmp(k, "multipitch") || !strcmp(k, "mp")) {
+            applies = kind == K_AUDIO || both;
+            ok = parse_multipitch_list(v, c.multipitch, sizeof c.multipitch);
+        }
         else if (!strcmp(k, "vol")) { applies = kind == K_AUDIO || both; ok = parse_num(v, &c.vol) && c.vol >= 0; }
         else if (!strcmp(k, "volkey")) { applies = kind == K_AUDIO || both; ok = parse_key_list(v, c.vol_t, c.vol_v, &c.nvolk); }
         else if (!strcmp(k, "pitchkey")) { applies = kind == K_AUDIO || both; ok = parse_key_list(v, c.pitch_t, c.pitch_v, &c.npitchk); }
@@ -1485,6 +1494,7 @@ static void print_table(Project *P)
                 if (c->lowpass) printf(" lowpass %g", c->lowpass);
                 if (c->highpass) printf(" highpass %g", c->highpass);
                 if (c->crush) printf(" crush %g", c->crush);
+                if (c->multipitch[0]) printf(" multipitch %s", c->multipitch);
             }
             if (c->opacity != 1) printf(" opacity %g", c->opacity);
             if (strcmp(c->blend, "normal")) printf(" blend %s", c->blend);
@@ -1583,11 +1593,14 @@ typedef struct {
     const char *out, *vcodec, *preset, *vb, *ab, *music;
     int crf, W, H, jobs, keep, print_only, quiet, no_audio, scale_given, shared;
     double from, to, chunk;
+    char mpdir[PATH_MAX];             /* temporary processed multipitch audio */
 } Opt;
 
 static const char *font_fallback(const char *name);
 
 static int g_newfc = -1;   /* ffmpeg >= 7: use -/filter_complex FILE */
+static int g_multipitch_enabled = 0;
+static char g_multipitch_bin[PATH_MAX];
 
 static void detect_ffmpeg(void)
 {
@@ -1606,6 +1619,99 @@ static void detect_ffmpeg(void)
     }
     while (fgets(line, sizeof line, f)) {}
     pclose(f);
+}
+
+static int mp_executable(const char *p)
+{
+    if (!p || !*p) return 0;
+    struct stat st;
+    return stat(p, &st) == 0 && S_ISREG(st.st_mode) && access(p, X_OK) == 0;
+}
+
+static int find_multipitch(void)
+{
+    if (g_multipitch_bin[0]) return 1;
+    char cand[PATH_MAX];
+    const char *env = getenv("TVED_MULTIPITCH");
+    if (mp_executable(env)) {
+        snprintf(g_multipitch_bin, sizeof g_multipitch_bin, "%s", env);
+        return 1;
+    }
+
+    const char *path = getenv("PATH");
+    if (path) {
+        for (const char *p = path;;) {
+            const char *q = strchr(p, ':');
+            size_t n = q ? (size_t)(q - p) : strlen(p);
+            char dir[PATH_MAX];
+            if (n == 0) snprintf(dir, sizeof dir, ".");
+            else snprintf(dir, sizeof dir, "%.*s", (int)n, p);
+            snprintf(cand, sizeof cand, "%s/multipitch", dir);
+            if (mp_executable(cand)) {
+                snprintf(g_multipitch_bin, sizeof g_multipitch_bin, "%s", cand);
+                return 1;
+            }
+            if (!q) break;
+            p = q + 1;
+        }
+    }
+
+    char exe[PATH_MAX];
+    ssize_t n = readlink("/proc/self/exe", exe, sizeof exe - 1);
+    if (n > 0) {
+        exe[n] = 0;
+        char *slash = strrchr(exe, '/');
+        if (slash) {
+            *slash = 0;
+            snprintf(cand, sizeof cand, "%s/multipitch", exe);
+            if (mp_executable(cand)) {
+                snprintf(g_multipitch_bin, sizeof g_multipitch_bin, "%s", cand);
+                return 1;
+            }
+        }
+    }
+
+    const char *home = getenv("HOME");
+    if (home) {
+        static const char *rels[] = {
+            "IronVideo/editor/multipitch", "IronVideo/multipitch",
+            "tved/multipitch", ".local/bin/multipitch", "multipitch", NULL
+        };
+        for (int i = 0; rels[i]; i++) {
+            snprintf(cand, sizeof cand, "%s/%s", home, rels[i]);
+            if (mp_executable(cand)) {
+                snprintf(g_multipitch_bin, sizeof g_multipitch_bin, "%s", cand);
+                return 1;
+            }
+        }
+    }
+
+    static const char *fixed[] = { "./multipitch", "/usr/local/bin/multipitch", "/usr/bin/multipitch",
+                                   "/opt/multipitch", NULL };
+    for (int i = 0; fixed[i]; i++)
+        if (mp_executable(fixed[i])) {
+            snprintf(g_multipitch_bin, sizeof g_multipitch_bin, "%s", fixed[i]);
+            return 1;
+        }
+    return 0;
+}
+
+static int parse_multipitch_list(const char *s, char *out, size_t n)
+{
+    char buf[512];
+    snprintf(buf, sizeof buf, "%s", s);
+    int count = 0;
+    size_t used = 0;
+    out[0] = 0;
+    for (char *t = strtok(buf, ",; \t"); t; t = strtok(NULL, ",; \t")) {
+        double v;
+        if (!parse_num(t, &v) || fabs(v) > 60 || count >= 32) return 0;
+        int w = snprintf(out + used, n - used, "%s%.9g", count ? "," : "", v);
+        if (w < 0 || used + (size_t)w >= n) return 0;
+        used += (size_t)w;
+        count++;
+    }
+    return count > 0;
 }
 
 static double audio_key_at(const double *t, const double *v, int n, double x)
@@ -1642,6 +1748,11 @@ static void atempo(Str *f, double r)
     while (r > 2.0) { sa(f, ",atempo=2.0"); r /= 2.0; }
     while (r < 0.5) { sa(f, ",atempo=0.5"); r /= 0.5; }
     if (fabs(r - 1) > 1e-6) sa(f, ",atempo=%.6f", r);
+}
+
+static int audio_media_of(const Clip *c)
+{
+    return c->audio_media_override >= 0 ? c->audio_media_override : c->media;
 }
 
 static int cut(const Clip *c, double t0, double t1, double *rel, double *in, double *ln, double *skip)
@@ -3533,8 +3644,9 @@ static void build_graph(Project *P, const Opt *o, Clip **vis, int nvis, double t
             for (int i = 0; i < P->nc; i++) {
                 Clip *c = &P->c[i];
                 if (c->kind != K_AUDIO || !cut(c, t0, t1, &rel, &in, &ln, &skip)) continue;
-                if (loc[c->media] < 0) loc[c->media] = add_input(P, o, ins, nins, c->media, 0, 0);
-                acnt[c->media]++;
+                int am = audio_media_of(c);
+                if (loc[am] < 0) loc[am] = add_input(P, o, ins, nins, am, 0, 0);
+                acnt[am]++;
             }
     }
     for (int i = 0; i < P->nm && o->shared; i++) {
@@ -3668,13 +3780,14 @@ static void build_graph(Project *P, const Opt *o, Clip **vis, int nvis, double t
         for (int i = 0; i < P->nc; i++) {
             Clip *c = &P->c[i];
             if (c->kind != K_AUDIO || !cut(c, t0, t1, &rel, &in, &ln, &skip)) continue;
+            int am = audio_media_of(c);
             if (c->reverse) {
                 in = c->in + c->len * c->speed - (skip + ln) * c->speed;
                 if (in < 0) in = 0;
             }
-            if (P->m[c->media].dur > 0 && in >= P->m[c->media].dur) in = fmod(in, P->m[c->media].dur);
-            if (o->shared) sa(f, "[a%d_%d]", c->media, aseen[c->media]++);
-            else { sa(f, "[%d:a]", add_input(P, o, ins, nins, c->media, in, ln * c->speed)); in = 0; }
+            if (P->m[am].dur > 0 && in >= P->m[am].dur) in = fmod(in, P->m[am].dur);
+            if (o->shared) sa(f, "[a%d_%d]", am, aseen[am]++);
+            else { sa(f, "[%d:a]", add_input(P, o, ins, nins, am, in, ln * c->speed)); in = 0; }
             sa(f, "atrim=start=%.6f:duration=%.6f,asetpts=PTS-STARTPTS,aresample=%d,"
                   "aformat=sample_fmts=fltp:channel_layouts=stereo", in, ln * c->speed, P->ar);
             if (c->reverse) sa(f, ",areverse");
@@ -3818,6 +3931,148 @@ static int mkdir_p(const char *d)
     return 0;
 }
 
+
+/* ------------------------------------------------------- multipitch support */
+
+typedef struct { int src; char list[256]; int out; } MpCache;
+
+static void mp_cleanup(Opt *o)
+{
+    if (!o->mpdir[0]) return;
+    Str c = {0};
+    sa(&c, "rm -rf "); shq(&c, o->mpdir); run(c.s);
+    sfree(&c);
+    o->mpdir[0] = 0;
+}
+
+/* Preprocess whole audio sources into WAV files with the external multipitch tool.
+ * A processed media entry is appended and only the audio side of a clip is redirected;
+ * av clips keep their original video source. */
+static int prepare_multipitch(Project *P, Opt *o, const char *outdir, const char *relprefix)
+{
+    if (o->no_audio) return 1;
+    int needed = 0;
+    for (int i = 0; i < P->nc; i++) {
+        Clip *c = &P->c[i];
+        if (c->multipitch[0] && (c->kind == K_AUDIO || c->kind == K_VIDEO)) { needed = 1; break; }
+    }
+    if (!needed) return 1;
+    if (!g_multipitch_enabled) {
+        fprintf(stderr, "tved: this project uses multipitch; add --enable-multipitch to use it\n");
+        return 0;
+    }
+    if (!find_multipitch()) {
+        fprintf(stderr, "tved: multipitch tool not found. Put a 'multipitch' executable in PATH,\n"
+                        "      set TVED_MULTIPITCH=/path/to/multipitch, or install it next to tved.\n");
+        return 0;
+    }
+
+    char dir[PATH_MAX];
+    int made = 0;
+    if (outdir) {
+        snprintf(dir, sizeof dir, "%s", outdir);
+    } else {
+        const char *td = getenv("TMPDIR");
+        snprintf(dir, sizeof dir, "%s/tved-multipitch.XXXXXX", td && td[0] ? td : "/tmp");
+        if (!mkdtemp(dir)) {
+            fprintf(stderr, "tved: can't create a multipitch work directory: %s\n", strerror(errno));
+            return 0;
+        }
+        made = 1;
+        snprintf(o->mpdir, sizeof o->mpdir, "%s", dir);
+    }
+
+    MpCache *cache = calloc((size_t)(P->nc + 1), sizeof *cache);
+    int ncache = 0, idx = 0, ok = 1;
+    for (int i = 0; i < P->nc && ok; i++) {
+        Clip *c = &P->c[i];
+        if (!c->multipitch[0] || (c->kind != K_AUDIO && c->kind != K_VIDEO)) continue;
+        int src = c->media;
+        if (src < 0 || src >= P->nm) {
+            fprintf(stderr, "tved: multipitch clip has no media source\n");
+            ok = 0;
+            break;
+        }
+        int found = -1;
+        for (int k = 0; k < ncache; k++)
+            if (cache[k].src == src && !strcmp(cache[k].list, c->multipitch)) { found = cache[k].out; break; }
+        if (found >= 0) { c->audio_media_override = found; continue; }
+        if (!P->m[src].has_a) {
+            fprintf(stderr, "tved: multipitch: source '%s' has no audio\n", P->m[src].name);
+            ok = 0;
+            break;
+        }
+
+        char srcpath[2048];
+        double sdur = P->m[src].dur;
+        snprintf(srcpath, sizeof srcpath, "%s", P->m[src].path);
+        int n = ++idx;
+        char inwav[PATH_MAX], outwav[PATH_MAX], fname[64];
+        snprintf(inwav, sizeof inwav, "%s/mp_in_%03d.wav", dir, n);
+        snprintf(fname, sizeof fname, "mp_%03d.wav", n);
+        snprintf(outwav, sizeof outwav, "%s/%s", dir, fname);
+
+        Str cmd = {0};
+        sa(&cmd, "ffmpeg -y -hide_banner -loglevel error -nostdin -i ");
+        shq(&cmd, srcpath);
+        sa(&cmd, " -map 0:a:0 -vn -ac 2 -ar %d -c:a pcm_s16le ", P->ar);
+        shq(&cmd, inwav);
+        int rc = run(cmd.s);
+        sfree(&cmd);
+        if (rc) {
+            fprintf(stderr, "tved: multipitch: could not extract audio from %s\n", srcpath);
+            unlink(inwav);
+            ok = 0;
+            break;
+        }
+
+        Str mp = {0};
+        shq(&mp, g_multipitch_bin);
+        sa(&mp, " ");
+        shq(&mp, inwav);
+        sa(&mp, " ");
+        shq(&mp, outwav);
+        sa(&mp, " ");
+        shq(&mp, c->multipitch);
+        rc = run(mp.s);
+        sfree(&mp);
+        unlink(inwav);
+        if (rc) {
+            fprintf(stderr, "tved: multipitch failed for %s (%s)\n", srcpath, c->multipitch);
+            unlink(outwav);
+            ok = 0;
+            break;
+        }
+
+        P->m = xrealloc(P->m, sizeof(Media) * (size_t)(P->nm + 1));
+        Media *nm = &P->m[P->nm];
+        memset(nm, 0, sizeof *nm);
+        snprintf(nm->name, sizeof nm->name, "__mp_%d", n);
+        if (relprefix) snprintf(nm->path, sizeof nm->path, "%s/%s", relprefix, fname);
+        else snprintf(nm->path, sizeof nm->path, "%s", outwav);
+        nm->dur = sdur;
+        nm->probed = 1;
+        nm->has_a = 1;
+        nm->used = 1;
+        int out = P->nm++;
+        cache[ncache].src = src;
+        snprintf(cache[ncache].list, sizeof cache[ncache].list, "%s", c->multipitch);
+        cache[ncache].out = out;
+        ncache++;
+        c->audio_media_override = out;
+    }
+    free(cache);
+    if (!ok) {
+        if (made) {
+            Str rm = {0};
+            sa(&rm, "rm -rf "); shq(&rm, dir); run(rm.s); sfree(&rm);
+            o->mpdir[0] = 0;
+        }
+        return 0;
+    }
+    return 1;
+}
+
 static int render_frame(Project *P, Opt *o, double t, const char *png)
 {
     detect_ffmpeg();
@@ -3868,9 +4123,10 @@ static int render(Project *P, Opt *o)
     from = floor(from * P->fps + 1e-6) / P->fps;
     to = ceil(to * P->fps - 1e-3) / P->fps;
     if (to - from < 1.0 / P->fps) { fprintf(stderr, "tved: nothing to render (%.3f-%.3f s)\n", from, to); return 1; }
+    if (!prepare_multipitch(P, o, NULL, NULL)) return 1;
     char work[2100];
     snprintf(work, sizeof work, "%s.parts", o->out);
-    if (!mkdir_p(work)) return 1;
+    if (!mkdir_p(work)) { mp_cleanup(o); return 1; }
 
     int nvis;
     Clip **vis = visual_list(P, &nvis);
@@ -3980,6 +4236,9 @@ static int render(Project *P, Opt *o)
     for (int k = 0; k < nch; k++) free(cmds[k]);
     free(cmds); free(len); free(used); free(vis);
     sfree(&list); sfree(&fin);
+    if (o->print_only) {
+        if (o->mpdir[0]) fprintf(stderr, "tved: multipitch audio kept in %s\n", o->mpdir);
+    } else mp_cleanup(o);
     return rc;
 }
 
@@ -4125,6 +4384,12 @@ static int export_sh(Project *P, Opt *o, const char *script_path, const char *la
     snprintf(auxabs, sizeof auxabs, "%s/tved-export-files", stage);
     if (mkdir(auxabs, 0755) != 0 && errno != EEXIST) {
         fprintf(stderr, "tved: can't create %s: %s\n", auxabs, strerror(errno));
+        Str rm = {0};
+        sa(&rm, "rm -rf "); shq(&rm, stage); run(rm.s); sfree(&rm);
+        return 1;
+    }
+
+    if (!prepare_multipitch(P, o, auxabs, "tved-export-files")) {
         Str rm = {0};
         sa(&rm, "rm -rf "); shq(&rm, stage); run(rm.s); sfree(&rm);
         return 1;
@@ -7506,6 +7771,7 @@ static int pull_veg_opts(int argc, char **argv, int from, VegOpt *O)
         else if (!strcmp(a, "--no-generators")) O->no_generators = 1;
         else if (!strcmp(a, "--no-fx")) O->no_fx = 1;
         else if (!strcmp(a, "--enable-extra-keyframes")) O->extra_keyframes = 1;
+        else if (!strcmp(a, "--enable-multipitch")) g_multipitch_enabled = 1;
         else {
             if (!strcmp(a, "--no-audio")) O->no_audio = 1;   /* also a render option: keep it */
             argv[w++] = argv[i];
@@ -7668,6 +7934,7 @@ static void usage(void)
          "  --size WxH --fps N --ar HZ (default: the project's own)   --limit SEC  --src-offset SEC\n"
          "  --no-speed --no-cutoff --no-pancrop --no-track-shadow --no-generators --no-fx --no-video --no-rubberband\n"
          "  --enable-extra-keyframes  split animated OFX effects into interpolated clip segments\n"
+         "  --enable-multipitch       allow multipitch= audio clips (finds ./multipitch or $TVED_MULTIPITCH)\n"
          "  --fx-clip N=EFFECT[=VALUE]  extra effect on video clip N (tv wavev invert gray hue sat punch ...)\n"
          "  --last-in-front  --blend TRACK=MODE  --font FILE  --coord WxH  --time-unit N (default 1e7)\n"
          "\n"
@@ -7709,6 +7976,7 @@ static void usage(void)
          "  reverse=1  play the clip backwards              pitch  semitones (+12 = octave up)\n"
          "  vol    volume (1 = unchanged)              volkey=T,V;T,V  animated audio gain\n"
          "  pitchkey=T,S;T,S  animated pitch in semitones (smooth with pitch rubberband)\n"
+         "  multipitch=S1,S2,...  multi-voice pitch mix (needs --enable-multipitch)\n"
          "  x y w h  where the clip's frame goes (default: the whole frame). The picture is fitted\n"
          "         inside keeping its shape; the rest is see-through, so lower tracks show\n"
          "  win    Pan/Crop like Vegas: the part of the source to show, centre x,y and width,height\n"
@@ -7824,6 +8092,7 @@ static int parse_opts(Opt *o, Project *P, int argc, char **argv, int i)
         else if (!strcmp(a, "--seek")) o->shared = 0;
         else if (!strcmp(a, "--keep")) o->keep = 1;
         else if (!strcmp(a, "--print")) o->print_only = 1;
+        else if (!strcmp(a, "--enable-multipitch")) g_multipitch_enabled = 1;
         else { fprintf(stderr, "tved: unknown option %s (see `tved help`)\n", a); return 0; }
         continue;
 bad:

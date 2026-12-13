@@ -29,7 +29,7 @@ It also includes a VEGAS-style TUI with a live preview, timeline, clip trimming,
 - **Keyframed effect import** — `--enable-extra-keyframes` samples almost every animated OFX effect parameter, including Pan/Crop and track effects, into short interpolated segments.
 - **Third-party import approximations** — NewBlue, Sapphire, Boris FX, Red Giant, and HitFilm plugins map to the closest native tved effect instead of being dropped.
 - **3D Shadow** — a floor-level shadow/extrusion card for layered roomscan-style panels.
-- **Audio effects** — vibrato, tremolo, echo, reverb, chorus, flanger, phaser, bitcrush, EQ, filters, and fades.
+- **Audio effects** — vibrato, tremolo, echo, reverb, chorus, flanger, phaser, bitcrush, EQ, filters, fades, and multi-voice pitch mixing.
 - **Terminal timeline editor** — VEGAS-like layout, live preview, mouse and keyboard editing.
 - **Fast ffmpeg rendering** — chunked, optionally parallel, with hardware encoder support.
 - **Single C file** — no build system, no runtime dependencies beyond ffmpeg/ffprobe.
@@ -40,6 +40,7 @@ It also includes a VEGAS-style TUI with a live preview, timeline, clip trimming,
 - `ffmpeg` and `ffprobe` in `PATH`
 - For MP4 output: an ffmpeg build with `libx264` and AAC
 - ffmpeg's `rubberband` filter for high-quality and keyframed pitch shifting
+- Optional: the external `multipitch` tool for `multipitch=` audio clips
 - A terminal with Unicode support for the TUI
 
 ## Build
@@ -108,6 +109,18 @@ color 3 1   0.5 #ffffff opacity=0.35 blend=addition
 ```
 
 Each video/audio line has a track, start time, length, and media name. Extra options control the in-point, speed, reverse playback, pitch, volume, placement, fades, and effects. Audio keyframes can be written with `volkey=T,V;T,V` and `pitchkey=T,S;T,S`; volume is frame-smooth and pitch is lerped every 20 ms through ffmpeg rubberband.
+
+For multi-voice pitch mixing, add semitones to an audio or `av` clip. It needs `--enable-multipitch` and the external `multipitch` executable:
+
+```text
+audio 2 0 4 clip multipitch=-12,0,12
+```
+
+```sh
+./tved render project.tved -o out.mp4 --enable-multipitch
+```
+
+tved looks for `multipitch` next to its own executable, in `PATH`, in common install locations, and at `~/IronVideo/editor/multipitch`. Override it with `TVED_MULTIPITCH=/path/to/multipitch`. The source audio is preprocessed once per source/voice list, so a long source can take a while.
 
 ```text
 video 2 0 3 clip in=2 x=880 y=40 w=360 h=202 opacity=0.9
@@ -249,6 +262,7 @@ Common options:
 - `--chunk SEC`, `-j N` — chunk length and parallel jobs
 - `--seek` — per-clip input seeking for media from all over a long file
 - `--music FILE` — replace all MP3/WAV music media with one file
+- `--enable-multipitch` — allow `multipitch=` audio clips
 - `--no-audio`, `--keep`, `--print`
 
 ## Exporting a standalone shell script
@@ -267,7 +281,7 @@ Common options:
 - `FFMPEG=... ./project.sh` — use a different ffmpeg binary
 - `TVED_KEEP=1 ./project.sh` — keep the temporary filter/part directory
 
-Everything except the source media is embedded in the script. Use `--from`, `--to`, `--size`, `--chunk`, and the other render options as usual.
+Everything except the source media is embedded in the script. Multipitch audio is preprocessed and embedded too, so the exported script does not need the `multipitch` tool. Use `--from`, `--to`, `--size`, `--chunk`, and the other render options as usual.
 
 ## How it works
 
@@ -285,6 +299,7 @@ Everything except the source media is embedded in the script. Use `--from`, `--t
 - Some NewBlue/third-party looks are approximated by preset name because their original engines are not available.
 - Complex effect chains, especially per-pixel warps and blurs, can render slowly at high resolution.
 - `pitch rubberband` requires ffmpeg's rubberband filter; keyframed `pitchkey` also requires it for smooth updates.
+- `multipitch` is external and gated behind `--enable-multipitch`; VST support is not implemented yet.
 - `.veg` files often reference Windows paths; use the media replacement options above.
 - The TUI is designed for a reasonably large terminal. Smaller windows still work but hide some detail.
 
