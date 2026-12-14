@@ -47,11 +47,26 @@ static int read_wav(const char *path, std::vector<short> &samples, int &frames, 
         }
         if (fseek(f, next, SEEK_SET) != 0) break;
     }
-    if (!data_off || (fmt != 1 && fmt != 0xFFFE) || bits != 16 || ch < 1 || ch > 32 || sr <= 0) { fclose(f); return 0; }
+    if (!data_off || !(((fmt == 1 || fmt == 0xFFFE) && bits == 16) || (fmt == 3 && bits == 32)) ||
+        ch < 1 || ch > 32 || sr <= 0) { fclose(f); return 0; }
     if (fseek(f, data_off, SEEK_SET) != 0) { fclose(f); return 0; }
-    int n = (int)(data_size / 2);
-    samples.resize((size_t)n);
-    if (fread(samples.data(), 2, (size_t)n, f) != (size_t)n) { fclose(f); return 0; }
+    int n = 0;
+    if (fmt == 3) {
+        n = (int)(data_size / 4);
+        std::vector<float> fbuf((size_t)n);
+        if (fread(fbuf.data(), 4, (size_t)n, f) != (size_t)n) { fclose(f); return 0; }
+        samples.resize((size_t)n);
+        for (int i = 0; i < n; i++) {
+            float v = fbuf[(size_t)i];
+            if (v > 1) v = 1;
+            if (v < -1) v = -1;
+            samples[(size_t)i] = (short)lrintf(v * 32767.0f);
+        }
+    } else {
+        n = (int)(data_size / 2);
+        samples.resize((size_t)n);
+        if (fread(samples.data(), 2, (size_t)n, f) != (size_t)n) { fclose(f); return 0; }
+    }
     fclose(f);
     frames = n / ch; channels = ch; rate = sr;
     return 1;

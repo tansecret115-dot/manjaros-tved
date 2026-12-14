@@ -160,13 +160,42 @@ static int read_wav(const char *path, short **samples, int *frames, int *channel
         }
         if (fseek(f, next, SEEK_SET) != 0) break;
     }
-    if (!data_off || (fmt != 1 && fmt != 0xFFFE) || bits != 16 || ch < 1 || ch > 32 || sr <= 0) {
+    if (!data_off || !(fmt == 1 && bits == 16) && !(fmt == 3 && bits == 32)) {
         fclose(f);
         return 0;
     }
-    if (data_size <= 0 || fseek(f, data_off, SEEK_SET) != 0) {
+    if (ch < 1 || ch > 32 || sr <= 0 || data_size <= 0 ||
+        fseek(f, data_off, SEEK_SET) != 0) {
         fclose(f);
         return 0;
+    }
+    if (fmt == 3) {
+        int n = (int)(data_size / 4);
+        float *fbuf = malloc((size_t)n * sizeof(float));
+        if (!fbuf || fread(fbuf, sizeof(float), (size_t)n, f) != (size_t)n) {
+            free(fbuf);
+            fclose(f);
+            return 0;
+        }
+        short *buf = malloc((size_t)n * sizeof(short));
+        if (!buf) {
+            free(fbuf);
+            fclose(f);
+            return 0;
+        }
+        for (int i = 0; i < n; i++) {
+            float v = fbuf[i];
+            if (v > 1) v = 1;
+            if (v < -1) v = -1;
+            buf[i] = (short)lrintf(v * 32767.0f);
+        }
+        free(fbuf);
+        fclose(f);
+        *samples = buf;
+        *frames = n / ch;
+        *channels = ch;
+        *rate = sr;
+        return 1;
     }
     int n = (int)(data_size / 2);
     short *buf = malloc((size_t)n * sizeof(short));

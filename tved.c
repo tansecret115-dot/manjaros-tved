@@ -3978,6 +3978,7 @@ static void video_args(Str *c, const Opt *o)
 typedef struct {
     char path[PATH_MAX];                 /* bundle path for VST3, DLL path for VST2 */
     char binpath[PATH_MAX];              /* VST3 module binary inside the bundle */
+    char native[16];                     /* standalone Linux program kind, if any */
     char name[256];
     char product[256];
     char vendor[256];
@@ -4089,12 +4090,54 @@ static int vst3_binary_path(const char *path, char *out, size_t n)
     return 0;
 }
 
+static int native_program_path(const char *name, char *out, size_t n);
+
+static const char *native_kind_for_path(const char *path)
+{
+    const char *base = strrchr(path, '/');
+    base = base ? base + 1 : path;
+    if (!strcmp(base, "ov")) return "ov";
+    if (!strcmp(base, "vocodex")) return "vocodex";
+    if (!strcmp(base, "4orm") || !strcmp(base, "mp")) return "4orm";
+    if (!strcmp(base, "grumble")) return "grumble";
+    if (!strcmp(base, "vocoder")) return "vocoder";
+    return NULL;
+}
+
+static const char *native_canonical(const char *kind)
+{
+    if (!strcmp(kind, "ov")) return "OrangeVocoder";
+    if (!strcmp(kind, "vocodex")) return "IL Vocodex";
+    if (!strcmp(kind, "4orm")) return "4ormulator";
+    if (!strcmp(kind, "grumble")) return "tb_grumblebum";
+    if (!strcmp(kind, "vocoder")) return "Vocoder";
+    return kind;
+}
+
 static void vst_add(const char *path, int modern)
 {
     if (g_nvst >= 64 || !path || !*path) return;
     char ap[PATH_MAX];
     abs_path(path, ap, sizeof ap);
     for (int i = 0; i < g_nvst; i++) if (!strcmp(g_vst[i].path, ap)) return;
+    const char *nk = native_kind_for_path(ap);
+    if (nk) {
+        if (access(ap, X_OK) != 0) {
+            char found[PATH_MAX];
+            if (native_program_path(nk, found, sizeof found)) snprintf(ap, sizeof ap, "%s", found);
+        }
+        if (access(ap, X_OK) == 0) {
+            VstPlugin *nv = &g_vst[g_nvst];
+            memset(nv, 0, sizeof *nv);
+            snprintf(nv->path, sizeof nv->path, "%s", ap);
+            snprintf(nv->native, sizeof nv->native, "%s", nk);
+            snprintf(nv->name, sizeof nv->name, "%s", native_canonical(nk));
+            nv->bits = 64;
+            g_nvst++;
+            fprintf(stderr, "tved: native program: %s (%s)\n", nv->name, nv->path);
+            return;
+        }
+    }
     VstPlugin *v = &g_vst[g_nvst];
     memset(v, 0, sizeof *v);
     snprintf(v->path, sizeof v->path, "%s", ap);
@@ -4189,6 +4232,10 @@ static void vst_scan_path(const char *path)
             snprintf(p, sizeof p, "%s/%s", path, de->d_name);
             if (ends_with_ci(de->d_name, ".dll") || ends_with_ci(de->d_name, ".vst3"))
                 vst_add(p, ends_with_ci(de->d_name, ".vst3"));
+            else if (!strcmp(de->d_name, "ov") || !strcmp(de->d_name, "vocodex") ||
+                     !strcmp(de->d_name, "4orm") || !strcmp(de->d_name, "mp") ||
+                     !strcmp(de->d_name, "grumble") || !strcmp(de->d_name, "vocoder"))
+                vst_add(p, 0);
             else {
                 struct stat s2;
                 if (stat(p, &s2) == 0 && S_ISDIR(s2.st_mode)) vst_scan_path(p);
@@ -4340,7 +4387,7 @@ static int wav_is_silent(const char *path)
         fclose(f);
         return 0;
     }
-    int bits = 0, ch = 0;
+    int tag = 0, bits = 0, ch = 0;
     long data_off = 0, data_size = 0;
     for (;;) {
         unsigned char c[8];
@@ -4350,6 +4397,7 @@ static int wav_is_silent(const char *path)
         if (!memcmp(c, "fmt ", 4)) {
             unsigned char b[16];
             if (sz < 16 || fread(b, 1, 16, f) != 16) break;
+            tag = b[0] | (b[1] << 8);
             ch = b[2] | (b[3] << 8);
             bits = b[14] | (b[15] << 8);
         } else if (!memcmp(c, "data", 4)) {
@@ -4359,7 +4407,10 @@ static int wav_is_silent(const char *path)
         }
         if (fseek(f, next, SEEK_SET) != 0) break;
     }
-    if (!data_off || ch < 1 || bits != 16) { fclose(f); return 0; }
+    if (!data_off || ch < 1 || (bits != 16 && !(tag == 3 && bits == 32))) {
+        fclose(f);
+        return 0;
+    }
     if (fseek(f, data_off, SEEK_SET) != 0) { fclose(f); return 0; }
     unsigned char buf[8192];
     long left = data_size;
@@ -4368,14 +4419,141 @@ static int wav_is_silent(const char *path)
         size_t want = left < (long)sizeof buf ? (size_t)left : sizeof buf;
         size_t got = fread(buf, 1, want, f);
         if (got == 0) break;
-        for (size_t i = 0; i + 1 < got; i += 2) {
-            if (buf[i] || buf[i + 1]) { silent = 0; break; }
+        if (tag == 3 && bits == 32) {
+            for (size_t i = 0; i + 3 < got; i += 4) {
+                if (buf[i] | buf[i + 1] | buf[i + 2] | buf[i + 3]) { silent = 0; break; }
+            }
+        } else {
+            for (size_t i = 0; i + 1 < got; i += 2) {
+                if (buf[i] || buf[i + 1]) { silent = 0; break; }
+            }
         }
         if (!silent) break;
         left -= (long)got;
     }
     fclose(f);
     return silent;
+}
+
+static int native_program_path(const char *name, char *out, size_t n)
+{
+    const char *dirs = getenv("TVED_PROGRAMS");
+    if (dirs && *dirs) {
+        char tmp[PATH_MAX];
+        snprintf(tmp, sizeof tmp, "%s", dirs);
+        for (char *p = tmp; p && *p; ) {
+            char *sep = strpbrk(p, ":,");
+            if (sep) *sep = 0;
+            snprintf(out, n, "%s/%s", *p ? p : ".", name);
+            if (access(out, X_OK) == 0) return 1;
+            if (!sep) break;
+            p = sep + 1;
+        }
+    }
+    char exe[PATH_MAX];
+    ssize_t k = readlink("/proc/self/exe", exe, sizeof exe - 1);
+    if (k > 0) {
+        exe[k] = 0;
+        char *slash = strrchr(exe, '/');
+        if (slash) {
+            *slash = 0;
+            snprintf(out, n, "%s/%s", exe, name);
+            if (access(out, X_OK) == 0) return 1;
+        }
+    }
+    snprintf(out, n, "./%s", name);
+    if (access(out, X_OK) == 0) return 1;
+    snprintf(out, n, "/home/beebo/IronVideo/editor/%s", name);
+    if (access(out, X_OK) == 0) return 1;
+    const char *home = getenv("HOME");
+    if (home) {
+        snprintf(out, n, "%s/IronVideo/editor/%s", home, name);
+        if (access(out, X_OK) == 0) return 1;
+    }
+    return 0;
+}
+
+static void vst_add_native_defaults(void)
+{
+    static int done = 0;
+    if (done) return;
+    done = 1;
+    static const char *kinds[] = { "ov", "vocodex", "4orm", "grumble", "vocoder" };
+    for (size_t i = 0; i < sizeof kinds / sizeof kinds[0]; i++) {
+        char path[PATH_MAX];
+        if (native_program_path(kinds[i], path, sizeof path)) vst_add(path, 0);
+    }
+}
+
+static int native_name_for(const char *effect, const char *plugin, char *out, size_t n)
+{
+    char e[256], p[256];
+    vst_norm(effect ? effect : "", e, sizeof e);
+    vst_norm(plugin ? plugin : "", p, sizeof p);
+    if (strstr(e, "vocodex") || strstr(p, "vocodex")) { snprintf(out, n, "vocodex"); return 1; }
+    if (strstr(e, "4orm") || strstr(p, "4orm")) { snprintf(out, n, "4orm"); return 1; }
+    if (strstr(e, "grumble") || strstr(p, "grumble")) { snprintf(out, n, "grumble"); return 1; }
+    if (strstr(e, "orange") || strstr(p, "orange") || !strcmp(e, "effect")) {
+        snprintf(out, n, "ov");
+        return 1;
+    }
+    if (strstr(e, "vocoder") || strstr(p, "vocoder")) { snprintf(out, n, "vocoder"); return 1; }
+    return 0;
+}
+
+static int native_process(const char *prog, const char *kind, const char *inwav,
+                          const char *outwav, const char *preset)
+{
+    Str cmd = {0};
+    sa(&cmd, "timeout 60 "); shq(&cmd, prog);
+    if (!strcmp(kind, "ov")) {
+        sa(&cmd, " --mod "); shq(&cmd, inwav);
+        sa(&cmd, " --out "); shq(&cmd, outwav);
+        if (preset && *preset) {
+            sa(&cmd, " --preset "); shq(&cmd, preset);
+        }
+    } else if (!strcmp(kind, "vocodex")) {
+        if (preset && *preset) { sa(&cmd, " --preset "); shq(&cmd, preset); }
+        sa(&cmd, " --mod "); shq(&cmd, inwav);
+        sa(&cmd, " --out "); shq(&cmd, outwav);
+    } else if (!strcmp(kind, "4orm")) {
+        int e = 1;
+        if (preset) {
+            const char *q = strstr(preset, "Init");
+            if (!q) q = strstr(preset, "init");
+            if (q) { int v = atoi(q + 4); if (v >= 1 && v <= 32) e = v; }
+        }
+        sa(&cmd, " -e %d ", e); shq(&cmd, inwav); sa(&cmd, " "); shq(&cmd, outwav);
+    } else if (!strcmp(kind, "grumble")) {
+        sa(&cmd, " -i "); shq(&cmd, inwav);
+        sa(&cmd, " -o "); shq(&cmd, outwav);
+        sa(&cmd, " --preset init");
+    } else if (!strcmp(kind, "vocoder")) {
+        shq(&cmd, outwav);
+        sa(&cmd, " -mod "); shq(&cmd, inwav);
+        sa(&cmd, " -carrier "); shq(&cmd, inwav);
+    } else {
+        sfree(&cmd);
+        return 0;
+    }
+    int rc = run(cmd.s);
+    sfree(&cmd);
+
+    struct stat st;
+    int ok = rc == 0 && stat(outwav, &st) == 0 && st.st_size > 44 && !wav_is_silent(outwav);
+    if (!ok && !strcmp(kind, "vocodex")) {
+        unlink(outwav);
+        Str retry = {0};
+        sa(&retry, "timeout 60 "); shq(&retry, prog);
+        if (preset && *preset) { sa(&retry, " --preset "); shq(&retry, preset); }
+        sa(&retry, " --mod "); shq(&retry, inwav);
+        sa(&retry, " --carrier "); shq(&retry, inwav);
+        sa(&retry, " --out "); shq(&retry, outwav);
+        int rc2 = run(retry.s);
+        sfree(&retry);
+        ok = rc2 == 0 && stat(outwav, &st) == 0 && st.st_size > 44 && !wav_is_silent(outwav);
+    }
+    return ok;
 }
 
 static int vst_process_clip(Project *P, Clip *c, int *plug, int *sidx, int np, const char *dir,
@@ -4405,6 +4583,34 @@ static int vst_process_clip(Project *P, Clip *c, int *plug, int *sidx, int np, c
         VstPlugin *v = &g_vst[plug[k]];
         char host[PATH_MAX], wp[PATH_MAX], wi[PATH_MAX], wo[PATH_MAX], out[PATH_MAX];
         snprintf(out, sizeof out, "%s/vst_%03d_%02d.wav", dir, n, k);
+        char nkind[32], nprog[PATH_MAX];
+        const char *npreset = sidx[k] >= 0 ? c->vstpreset[sidx[k]] : "";
+        if (v->native[0]) {
+            fprintf(stderr, "tved: VST: using native %s for %s\n", v->native, v->name);
+            if (native_process(v->path, v->native, cur, out, npreset)) {
+                if (strcmp(cur, inwav)) unlink(cur);
+                snprintf(cur, sizeof cur, "%s", out);
+                snprintf(finalwav, sizeof finalwav, "%s", out);
+                ok = 1;
+                continue;
+            }
+            fprintf(stderr, "tved: VST: native %s failed; continuing without it\n", v->native);
+            unlink(out);
+            break;
+        }
+        if (native_name_for(c->vstfx[sidx[k]], v->name, nkind, sizeof nkind) &&
+            native_program_path(nkind, nprog, sizeof nprog)) {
+            fprintf(stderr, "tved: VST: using native %s for %s\n", nkind, v->name);
+            if (native_process(nprog, nkind, cur, out, npreset)) {
+                if (strcmp(cur, inwav)) unlink(cur);
+                snprintf(cur, sizeof cur, "%s", out);
+                snprintf(finalwav, sizeof finalwav, "%s", out);
+                ok = 1;
+                continue;
+            }
+            fprintf(stderr, "tved: VST: native %s failed; falling back to %s\n", nkind, v->name);
+            unlink(out);
+        }
         win_path(cur, wi, sizeof wi);
         win_path(out, wo, sizeof wo);
         Str vc = {0};
@@ -4530,6 +4736,7 @@ static int vst_process_clip(Project *P, Clip *c, int *plug, int *sidx, int np, c
 static int prepare_vstfx(Project *P, Opt *o, const char *outdir, const char *relprefix)
 {
     if (o->no_audio || g_nvst == 0) return 1;
+    vst_add_native_defaults();
     int needed = 0;
     for (int i = 0; i < P->nc; i++) {
         Clip *c = &P->c[i];
@@ -8790,9 +8997,9 @@ static void usage(void)
          "  --no-speed --no-cutoff --no-pancrop --no-track-shadow --no-generators --no-fx --no-video --no-rubberband\n"
          "  --enable-extra-keyframes  split animated OFX effects into interpolated clip segments\n"
          "  --enable-multipitch       allow multipitch= audio clips (finds or downloads multipitch)\n"
-         "  --vst-plugin DLL          bridge one VST2 plugin to matching Vegas audio clips\n"
+         "  --vst-plugin FILE         bridge one VST2 DLL or native program\n"
          "  --modern-vst-plugin FILE  bridge a VST3 plugin (64-bit, via bundled host)\n"
-         "  --multiple-vsts [DIRS]    scan current dir or comma-separated dirs for VSTs\n"
+         "  --multiple-vsts [DIRS]    scan dirs for VSTs/native programs (default: .)\n"
          "  --fx-clip N=EFFECT[=VALUE]  extra effect on video clip N (tv wavev invert gray hue sat punch ...)\n"
          "  --last-in-front  --blend TRACK=MODE  --font FILE  --coord WxH  --time-unit N (default 1e7)\n"
          "\n"
@@ -8839,6 +9046,7 @@ static void usage(void)
          "  vstpreset=\"NAME\"  saved VST preset/program name\n"
          "  vstset=\"i=v;...\"  saved VST2 parameter values\n"
          "  vstchunk=\"BASE64\"  saved VST2 program chunk\n"
+         "  native programs: ov vocodex 4orm grumble vocoder (next to tved or TVED_PROGRAMS)\n"
          "  x y w h  where the clip's frame goes (default: the whole frame). The picture is fitted\n"
          "         inside keeping its shape; the rest is see-through, so lower tracks show\n"
          "  win    Pan/Crop like Vegas: the part of the source to show, centre x,y and width,height\n"

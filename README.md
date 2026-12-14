@@ -175,7 +175,35 @@ Saved VST2 preset state from `.veg` files is decoded and preserved in generated 
 
 The same `CcnK` + `FPCh`/`FxCk` layout is used by standard VST2 `.fxp` presets, so project presets and external `.fxp` files decode with the same rules. IL Vocodex needs its modulator input enabled to produce sound; tved appends the compatibility setting after the saved state, so the clip self-vocodes when the project sidechain is unavailable. VST3 saved state is not decoded yet; VST3 plugins currently use their default preset.
 
-**Current limits:** VST2 and VST3 hosting use the included Windows host executables under Wine. VST3 support is 64-bit only. VST3 saved presets are not decoded yet. VST failures and silent outputs are logged, and the render continues with the dry audio.
+### Standalone Linux program backends
+
+The standalone effect programs are used when they are present. tved looks for these names next to its own executable, in `~/IronVideo/editor`, and in `TVED_PROGRAMS` (colon/comma-separated directories):
+
+- `ov` — Orange Vocoder
+- `vocodex` — IL Vocodex
+- `4orm` — 4ormulator
+- `grumble` — tb_grumblebum
+- `vocoder` — generic vocoder fallback
+
+Any `--vst-plugin`, `--modern-vst-plugin`, or `--multiple-vsts` argument enables the bridge; matching native programs are preferred, and the Wine VST is used as a fallback. You can also pass a program directly:
+
+```sh
+./tved render project.tved -o out.mp4 --vst-plugin /home/beebo/IronVideo/editor/ov
+./tved render project.tved -o out.mp4 --multiple-vsts /home/beebo/IronVideo/editor
+```
+
+Saved preset names are passed to `ov` and `vocodex`; `4orm` uses `-e N` from the saved `Init N` name, and `grumble` uses its `init` preset. The native programs are static Linux executables, so they do not need Wine.
+
+Other programs found in the editor folder:
+
+- `elastique` / `elastique36` — native Elastique pitch shifter; VST3 Elastique still uses the VST3 host because the saved VST3 pitch state is not decoded.
+- `mp` — a duplicate copy of `4orm`.
+- `p1280f9484v` / `p1280fe520v` — video-effect programs, not VST audio effects.
+- `multipitch` — already supported by `--enable-multipitch`.
+
+If no VST argument is supplied, neither VST nor native program processing is enabled.
+
+**Current limits:** VST2 and VST3 hosting use the included Windows host executables under Wine. VST3 support is 64-bit only. VST3 saved presets are not decoded yet. VST failures and silent outputs are logged, and the render continues with the dry audio. Native program availability depends on the programs being installed next to tved or in `TVED_PROGRAMS`.
 
 ```text
 video 2 0 3 clip in=2 x=880 y=40 w=360 h=202 opacity=0.9
