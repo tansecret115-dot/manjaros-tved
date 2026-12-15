@@ -25,7 +25,8 @@ It also includes a VEGAS-style TUI with a live preview, timeline, clip trimming,
 - **Plain-text projects** — readable, scriptable, and easy to edit by hand.
 - **VEGAS `.veg` import** — tracks, clips, Pan/Crop, Track Motion 2D shadows, text placement, fades, speed, reverse, pitch, solid/text/noise/color-gradient generators, light flares, and effect chains.
 - **VEGAS effects** — Color Curves, Levels, HSL, Color Corrector, Chroma Keyer, Gradient Map, blurs, Threshold, Cookie Cutter, Spherize, Pinch/Punch, Mirror, Deform, Convolution, Unsharp Mask, Pixelate, Radial Pixelate, Add Noise, Line Sync, Min and Max, Layer Dimensionality, Defocus, AutoLooks (approximate), TV Simulator, Film Effects, News Print, Light Rays, Border, Bump Map, Lens Flare, Crop, Timecode, and more.
-- **NewBlue effects** — AE Ghost, AE Line Drawing, Colored Pencil, LE Glow Pro, ME Wiggle, V4 Fish Eye, and AE DuoChrome.
+- **NewBlue effects** — AE Ghost, AE Line Drawing, Colored Pencil, LE Glow Pro, ME Wiggle, V4 Fish Eye, AE DuoChrome, and STRipple (Sapphire `S_WarpWaves` uses the same ripple).
+- **Exact VEGAS warps** — Pinch/Punch, Spherize, Swirl, Wave, and the Sapphire/NewBlue radial ripple use the original ffmpeg `geq` formulas, including subpixel sampling and the plug-in coordinate conventions. These are CPU-heavy; preview short sections while tuning them.
 - **Keyframed effect import** — `--enable-extra-keyframes` samples almost every animated OFX effect parameter, including Pan/Crop and track effects, into short interpolated segments.
 - **Third-party import approximations** — NewBlue, Sapphire, Boris FX, Red Giant, and HitFilm plugins map to the closest native tved effect instead of being dropped.
 - **3D Shadow** — a floor-level shadow/extrusion card for layered roomscan-style panels.
@@ -373,7 +374,7 @@ Everything except the source media is embedded in the script. Multipitch audio i
 
 1. A text project is parsed into tracks and clips.
 2. Each clip is decoded, trimmed, fitted to its rectangle, and transformed by Pan/Crop.
-3. Colour effects are baked into 3D LUTs; spatial effects become ffmpeg filter chains or precomputed remap maps.
+3. Colour effects are baked into 3D LUTs; Pinch/Punch, Spherize, Swirl, Wave, and Ripple use exact ffmpeg `geq` warps, while Deform and Radial Pixelate use precomputed remap maps.
 4. Layers are composited from back to front.
 5. Optional project-wide output effects run after compositing.
 6. ffmpeg encodes the result in chunks; the chunks are concatenated into the final file.

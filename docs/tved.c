@@ -197,7 +197,7 @@ enum {
     FXE_INVERT, FXE_GRAY, FXE_HSL, FXE_SEPIA, FXE_BRICON, FXE_MATRIX,
     FXE_LAB, FXE_COLORCORR, FXE_GRADIENT, FXE_LINEARBLUR, FXE_RADIALBLUR,
     FXE_GAUSSBLUR, FXE_THRESHOLD, FXE_SECCC, FXE_DEFORM, FXE_SWIRL,
-    FXE_WAVE, FXE_COOKIE, FXE_SPHERIZE, FXE_PINCH, FXE_TV, FXE_WAVEV,
+    FXE_WAVE, FXE_RIPPLE, FXE_COOKIE, FXE_SPHERIZE, FXE_PINCH, FXE_TV, FXE_WAVEV,
     FXE_INVLUM, FXE_PUNCH, FXE_TIMECODE, FXE_FILM, FXE_CURVES,
     FXE_NEWSPRINT, FXE_LIGHTRAYS, FXE_BORDER, FXE_BUMPMAP, FXE_LENSFLARE, FXE_GLOW,
     FXE_ECHO, FXE_SHAKE, FXE_VIGNETTE, FXE_CROP,
@@ -765,10 +765,22 @@ static int fx_parse(Project *P, int ln, Clip *c, const char *s)
         f->type = FXE_DEFORM; if (nv < 14) { perr(P, ln, "fx=deform needs 14 values"); c->nfx--; return 0; }
     }
     else if (!strcmp(n, "swirl") || !strcmp(n, "vswirl")) {
-        f->type = FXE_SWIRL; q[0] = nv > 0 ? q[0] : 0; q[3] = nv > 3 ? q[3] : 1; q[4] = nv > 4 ? q[4] : 1;
+        f->type = FXE_SWIRL; q[0] = nv > 0 ? q[0] : 0;
+        q[3] = nv > 3 ? q[3] : 1; q[4] = nv > 4 ? q[4] : 1;
+        q[5] = nv > 5 ? (q[5] != 0) : 0;      /* linear falloff instead of squared */
     }
     else if (!strcmp(n, "wave") || !strcmp(n, "vwave")) {
         f->type = FXE_WAVE; for (int k = 0; k < 6; k++) q[k] = nv > k ? q[k] : 0;
+    }
+    else if (!strcmp(n, "ripple") || !strcmp(n, "stripple") || !strcmp(n, "warpwaves") ||
+             !strcmp(n, "s_warpwaves")) {
+        f->type = FXE_RIPPLE;
+        q[0] = nv > 0 ? q[0] : 20;            /* amplitude, pixels */
+        q[1] = nv > 1 ? q[1] : 1;             /* cycles per second */
+        q[2] = nv > 2 && q[2] > 1e-6 ? q[2] : 20; /* radial wavelength, pixels */
+        q[3] = nv > 3 ? q[3] : 0.5;           /* centre x */
+        q[4] = nv > 4 ? q[4] : 0.5;           /* centre y */
+        q[5] = nv > 5 ? q[5] : 0;             /* phase */
     }
     else if (!strcmp(n, "cookie") || !strcmp(n, "cookiecutter")) {
         f->type = FXE_COOKIE;
@@ -2359,15 +2371,17 @@ static void fx_label(char *b, size_t n, int lbl, int idx, const char *suf)
     snprintf(b, n, "fx%d_%d%s", lbl, idx, suf);
 }
 
-/* Precompute the source-coordinate maps of a static warp. Values are 16-bit PGM pixels, as ffmpeg's
- * remap wants; pixels whose source does not exist (Deform) are marked with 65535 and filled black. */
+/* Precompute source-coordinate maps for the table-based warps (Deform and Radial Pixelate).
+ * Values are 16-bit PGM pixels, as ffmpeg's remap wants; pixels whose source does not exist
+ * (Deform) are marked with 65535 and filled black. Pinch/Punch, Spherize, Swirl, Wave and
+ * Ripple use the exact geq forms below instead, so they keep subpixel sampling. */
 static int fx_warp_maps(const char *dir, int w, int h, const Fx *f, char *xp, char *yp, char *ap, size_t n)
 {
     uint64_t hash = fx_hash(f, 1);
-    snprintf(xp, n, "%s/warp_%dx%d_%016llx_x.pgm", dir, w, h, (unsigned long long)hash);
-    snprintf(yp, n, "%s/warp_%dx%d_%016llx_y.pgm", dir, w, h, (unsigned long long)hash);
+    snprintf(xp, n, "%s/warp2_%dx%d_%016llx_x.pgm", dir, w, h, (unsigned long long)hash);
+    snprintf(yp, n, "%s/warp2_%dx%d_%016llx_y.pgm", dir, w, h, (unsigned long long)hash);
     ap[0] = 0;
-    if (f->type == FXE_DEFORM) snprintf(ap, n, "%s/warp_%dx%d_%016llx_a.pgm", dir, w, h, (unsigned long long)hash);
+    if (f->type == FXE_DEFORM) snprintf(ap, n, "%s/warp2_%dx%d_%016llx_a.pgm", dir, w, h, (unsigned long long)hash);
     if (access(xp, R_OK) == 0 && access(yp, R_OK) == 0 && (!ap[0] || access(ap, R_OK) == 0)) return 1;
     FILE *fx = fopen(xp, "wb"), *fy = fopen(yp, "wb"), *fa = ap[0] ? fopen(ap, "wb") : NULL;
     if (!fx || !fy || (ap[0] && !fa)) {
@@ -2383,27 +2397,7 @@ static int fx_warp_maps(const char *dir, int w, int h, const Fx *f, char *xp, ch
     for (int y = 0; y < h; y++)
         for (int x = 0; x < w; x++) {
             double u = (x + 0.5) / w, v = (y + 0.5) / h, su = u, sv = v, valid = 1;
-            if (f->type == FXE_SWIRL) {
-                double cx = 0.5 + 0.5 * f->p[1], cy = 0.5 - 0.5 * f->p[2];
-                double sx = 0.5 * fmax(fabs(f->p[3]), 0.001), sy = 0.5 * fmax(fabs(f->p[4]), 0.001);
-                double dx = (u - cx) / sx, dy = (v - cy) / sy;
-                double rr = sqrt(dx * dx + dy * dy), ff = fx_clamp(1 - rr, 0, 1), th = -15.0 * f->p[0] * ff * ff;
-                double cs = cos(th), sn = sin(th);
-                su = cx + (cs * dx - sn * dy) * sx;
-                sv = cy + (sn * dx + cs * dy) * sy;
-            } else if (f->type == FXE_WAVE) {
-                su = u + f->p[2] * sin(M_PI * f->p[0] * v + f->p[4]);
-                sv = v + f->p[3] * sin(M_PI * f->p[1] * u + f->p[5]);
-            } else if (f->type == FXE_SPHERIZE || f->type == FXE_PINCH) {
-                double cx = f->p[1], cy = f->p[2];
-                double rx = 0.5 * fmax(fabs(f->p[3]), 0.001), ry = 0.5 * fmax(fabs(f->p[4]), 0.001);
-                double dx = u - cx, dy = v - cy;
-                double rr = sqrt((dx / rx) * (dx / rx) + (dy / ry) * (dy / ry));
-                double hh = rr < 1 ? cos(M_PI * 0.5 * rr) : 0;
-                if (f->type == FXE_PINCH) hh *= hh;
-                su = cx + dx * (1 - 0.8 * f->p[0] * hh);
-                sv = cy + dy * (1 - 0.8 * f->p[0] * hh);
-            } else if (f->type == FXE_RADIALPIXELATE) {
+            if (f->type == FXE_RADIALPIXELATE) {
                 double lvl = fx_clamp(f->p[0], 0, 1);
                 if (lvl > 0.0001) {
                     int circular = f->ip[0] != 0;
@@ -2676,6 +2670,74 @@ static void grad_chan_expr(Str *b, int n, const double *v, const char *tc)
     sfree(&x);
 }
 
+/* Exact ffmpeg geq forms requested for the Vegas/Sapphire/NewBlue warps.
+ * They are slower than the precomputed remap tables but keep the original
+ * subpixel sampling and the plug-ins' coordinate conventions. */
+static void fx_geq_pinch(Str *f, const Fx *e)
+{
+    double S = e->p[0], cx = e->p[1], cy = e->p[2];
+    double sx = fmax(fabs(e->p[3]), 1e-6), sy = fmax(fabs(e->p[4]), 1e-6);
+    sa(f, ",format=yuva444p16le,geq='p("
+          "W*%.9g+(X-W*%.9g)*(1-(%.9g/4*PI)*pow(1-pow(min(hypot((X-W*%.9g)/(W*%.9g),(Y-H*%.9g)/(H*%.9g)),1),2),2)),"
+          "H*%.9g+(Y-H*%.9g)*(1-(%.9g/4*PI)*pow(1-pow(min(hypot((X-W*%.9g)/(W*%.9g),(Y-H*%.9g)/(H*%.9g)),1),2),2))"
+          ")':a='alpha(X,Y)',format=yuva420p",
+       cx, cx, S, cx, sx, cy, sy, cy, cy, S, cx, sx, cy, sy);
+}
+
+static void fx_geq_spherize(Str *f, const Fx *e, int w, int h)
+{
+    double S = e->p[0], cx = e->p[1], cy = e->p[2];
+    double sx = fmax(fabs(e->p[3]), 1e-6), sy = fmax(fabs(e->p[4]), 1e-6);
+    sa(f, ",format=yuva444p16le,scale=%d:%d,geq='if(lte(hypot((X-W*%.9g)/%.9g,(Y-H*%.9g)/%.9g),min(W,H)),p("
+          "W*%.9g+(X-W*%.9g)*max(1-%.9g*(1-(hypot((X-W*%.9g)/%.9g,(Y-H*%.9g)/%.9g)/min(W,H))),0),"
+          "H*%.9g+(Y-H*%.9g)*max(1-%.9g*(1-(hypot((X-W*%.9g)/%.9g,(Y-H*%.9g)/%.9g)/min(W,H))),0)),p(X,Y))'"
+          ":a='alpha(X,Y)',scale=%d:%d,setsar=1:1,format=yuva420p",
+       h, h, cx, sx, cy, sy, cx, cx, S, cx, sx, cy, sy,
+       cy, cy, S, cx, sx, cy, sy, w, h);
+}
+
+static void fx_geq_swirl(Str *f, const Fx *e, int w, int h)
+{
+    double S = e->p[0], cx = 0.5 + 0.5 * e->p[1], cy = 0.5 - 0.5 * e->p[2];
+    double sx = fmax(fabs(e->p[3]), 0.001), sy = fmax(fabs(e->p[4]), 0.001);
+    int pw = e->p[5] != 0 ? 1 : 2;
+    Str r = {0}, ang = {0}, fade = {0};
+    sa(&r, "hypot((X-W*%.9g)/%.9g,(Y-H*%.9g)/%.9g)", cx, sx, cy, sy);
+    sa(&ang, "atan2((Y-H*%.9g)*%.9g,(X-W*%.9g)*%.9g)", cy, sx, cx, sy);
+    sa(&fade, "if(lt(%s,min(W,H)),1-(%s)/min(W,H),0)", r.s, r.s);
+    sa(f, ",format=yuva444p16le,scale=%d:%d,geq='p("
+          "W*%.9g+(%s)*cos((%s)+(%.9g*PI^2*(-255/180))*pow(%s,%d))*%.9g,"
+          "H*%.9g+(%s)*sin((%s)+(%.9g*PI^2*(-255/180))*pow(%s,%d))*%.9g"
+          ")':a='alpha(X,Y)',scale=%d:%d,setsar=1:1,format=yuva420p",
+       h, h, cx, r.s, ang.s, S, fade.s, pw, sx,
+       cy, r.s, ang.s, S, fade.s, pw, sy, w, h);
+    sfree(&r); sfree(&ang); sfree(&fade);
+}
+
+static void fx_geq_wave(Str *f, const Fx *e, int w, int h)
+{
+    double wv = e->p[0], wh = e->p[1], av = e->p[2], ah = e->p[3], pv = e->p[4], ph = e->p[5];
+    sa(f, ",format=yuva444p,scale=640:640,geq='p("
+          "X-((sin((%.9g)+(Y/H)*(PI*%.9g)))*(-15*%.9g*40)),"
+          "Y-((sin((%.9g)+(X/W)*(PI*%.9g)))*(-15*%.9g*40))"
+          ")':a='alpha(X,Y)',scale=%d:%d,format=yuva420p",
+       pv, wv, av, ph, wh, ah, w, h);
+}
+
+static void fx_geq_ripple(Str *f, const Fx *e, double tofs)
+{
+    double A = e->p[0], F = e->p[1], L = e->p[2], cx = e->p[3], cy = e->p[4], P = e->p[5];
+    if (fabs(A) < 1e-6) return;
+    if (L < 1e-6) L = 20;
+    Str r = {0}, a = {0};
+    sa(&r, "hypot(X-W*%.9g,Y-H*%.9g)", cx, cy);
+    sa(&a, "%s+%.9g*sin(2*PI*%.9g*(T+%.9g)+%.9g-(%s)/%.9g)", r.s, A, F, tofs, P, r.s, L);
+    sa(f, ",format=yuva444p,geq='p(W*%.9g+(%s)*cos(atan2(Y-H*%.9g,X-W*%.9g)),"
+          "H*%.9g+(%s)*sin(atan2(Y-H*%.9g,X-W*%.9g)))':a='alpha(X,Y)',format=yuva420p",
+       cx, a.s, cy, cx, cy, a.s, cy, cx);
+    sfree(&r); sfree(&a);
+}
+
 static void effects(Str *f, Project *P, Clip *c, int w, int h, const char *workdir, int lbl, double tofs)
 {
     int idx = 0;
@@ -2779,13 +2841,29 @@ static void effects(Str *f, Project *P, Clip *c, int w, int h, const char *workd
             }
             break;
         }
-        case FXE_SWIRL:
-        case FXE_WAVE:
-        case FXE_DEFORM:
-        case FXE_SPHERIZE:
+        case FXE_RIPPLE:
+            fx_geq_ripple(f, e, tofs);
+            break;
         case FXE_PINCH:
+            if (fabs(e->p[0]) <= 0.0001) break;
+            fx_geq_pinch(f, e);
+            break;
+        case FXE_SPHERIZE:
+            if (fabs(e->p[0]) <= 0.0001) break;
+            fx_geq_spherize(f, e, w, h);
+            break;
+        case FXE_SWIRL:
+            if (fabs(e->p[0]) <= 0.0001) break;
+            fx_geq_swirl(f, e, w, h);
+            break;
+        case FXE_WAVE:
+            if ((fabs(e->p[0]) < 1e-6 && fabs(e->p[1]) < 1e-6) ||
+                (fabs(e->p[2]) < 1e-9 && fabs(e->p[3]) < 1e-9)) break;
+            fx_geq_wave(f, e, w, h);
+            break;
+        case FXE_DEFORM:
         case FXE_RADIALPIXELATE: {
-            if (e->p[0] <= 0.0001) break;
+            if (fabs(e->p[0]) <= 0.0001) break;
             char xp[2400], yp[2400], ap[2400];
             if (!fx_warp_maps(workdir, w, h, e, xp, yp, ap, sizeof xp)) break;
             sa(f, "[%s];movie=", l1); fesc(f, xp);
@@ -6311,6 +6389,13 @@ static void ofx_effect(VFx *v, const char *id, const char *preset, const OfxPara
     } else if (ci_contains(id, "genarts.sapphire.distort.s_shake")) {
         v->type = FXE_WIGGLE;
         v->prm[0] = 30; v->prm[1] = 1.5; v->prm[2] = 0.9;
+    } else if (ci_contains(id, "genarts.sapphire.distort.s_warpwaves") ||
+               ci_contains(id, "genarts.sapphire.distort.s_warpuddle")) {
+        /* S_WarpWaves, S_WarpPuddle and NewBlue STRipple use the radial ripple below. */
+        v->type = FXE_RIPPLE;
+        v->orig_type = FXE_RIPPLE;
+        v->prm[0] = 20; v->prm[1] = 1; v->prm[2] = 20;
+        v->prm[3] = 0.5; v->prm[4] = 0.5; v->prm[5] = 0;
     } else if (ci_contains(id, "genarts.sapphire.distort.s_warp")) {
         v->type = FXE_SWIRL_DEG;
         v->prm[0] = 24; v->prm[1] = 1;
@@ -6366,6 +6451,11 @@ static void ofx_effect(VFx *v, const char *id, const char *preset, const OfxPara
         for (int i = 0; i < 12; i++) v->mtx[i] = i % 5 == 0 ? 1.0f : 0.0f;
     } else if (ci_contains(id, "fxhome.hitfilm.tvdmage") || ci_contains(id, "fxhome.hitfilm.tvdamage")) {
         v->type = FXE_TV;
+    } else if (ci_contains(id, "newblue.stripple")) {
+        v->type = FXE_RIPPLE;
+        v->orig_type = FXE_RIPPLE;
+        v->prm[0] = 20; v->prm[1] = 1; v->prm[2] = 20;
+        v->prm[3] = 0.5; v->prm[4] = 0.5; v->prm[5] = 0;
     } else if (ci_contains(id, "newblue")) {
         v->type = FXE_COLORCORR;
         for (int i = 0; i < 12; i++) v->mtx[i] = i % 5 == 0 ? 1.0f : 0.0f;
@@ -7780,6 +7870,7 @@ static const char *vfx_type_name(int t)
     case FXE_DEFORM: return "Deform";
     case FXE_SWIRL: return "Swirl";
     case FXE_WAVE: return "Wave";
+    case FXE_RIPPLE: return "Ripple";
     case FXE_COOKIE: return "Cookie Cutter";
     case FXE_SPHERIZE: return "Spherize";
     case FXE_PINCH: return "Pinch/Punch";
@@ -7917,13 +8008,14 @@ static void emit_vfx(Str *b, const VFx *v)
         }
         break;
     }
-    case FXE_SWIRL: sa(b, " fx=\"vswirl:%.9g,%.9g,%.9g,%.9g,%.9g\"", q[0], q[1], q[2], q[3], q[4]); break;
+    case FXE_SWIRL: sa(b, " fx=\"vswirl:%.9g,%.9g,%.9g,%.9g,%.9g,%.9g\"", q[0], q[1], q[2], q[3], q[4], q[5]); break;
     case FXE_SWIRL_DEG: sa(b, " fx=\"swirl2:%.9g,%.9g\"", q[0], q[1]); break;
     case FXE_BULGE: sa(b, " fx=\"bulge:%.9g,%.9g\"", q[0], q[1]); break;
     case FXE_WAVE_PIX: sa(b, " fx=\"wavepix:%.9g,%.9g\"", q[0], q[1]); break;
     case FXE_SHARPEN: sa(b, " fx=\"sharpen:%.9g\"", q[0]); break;
     case FXE_EDGES: sa(b, " fx=\"edges\""); break;
     case FXE_WAVE: sa(b, " fx=\"vwave:%.9g,%.9g,%.9g,%.9g,%.9g,%.9g\"", q[0], q[1], q[2], q[3], q[4], q[5]); break;
+    case FXE_RIPPLE: sa(b, " fx=\"ripple:%.9g,%.9g,%.9g,%.9g,%.9g,%.9g\"", q[0], q[1], q[2], q[3], q[4], q[5]); break;
     case FXE_COOKIE:
         sa(b, " fx=\"cookie:%d,%d,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g\"",
            v->ip[0], v->ip[1], q[0], q[1], q[2], q[3], q[4], q[5], q[6], q[7], q[8], q[9]);
@@ -8956,6 +9048,7 @@ static const char *EXAMPLE =
 "video 3  5.0  0.5   clip  in=3 fx=\"sepia:0.7,0.2,0.8,0.65,0.5\" fx=\"gradient:0.8,2,0,0,0,0,1,1,1,1\"\n"
 "video 3  5.5  0.5   clip  in=4 fx=\"vswirl:1,0,0,1,1\" fx=\"vwave:2,2,0.02,0.02,0,0\" fx=\"cookie:0,0,0.3,0.05,0.02,1,1,0.5,0.5,1,0.5,0.2\"\n"
 "# more: bulge=0.6 (fisheye) / bulge=-0.6 (pinch) blur=4 sharpen=1 pixelate=12 mirror=left edges=1 shadow=1\n"
+"#       fx=\"ripple:20,1,20,0.5,0.5,0\" (S_WarpWaves/STRipple radial ripple)\n"
 "#       fadein=0.5,smooth fadeout=0.8,fast\n"
 "# audio: vibrato=6,0.5 tremolo=8 echo=250,0.4 reverb=0.5 chorus=1 flanger=1 phaser=1\n"
 "#        bass=8 treble=-6 lowpass=800 highpass=300 crush=6 fadein=0.2 fadeout=0.5\n"
@@ -9000,7 +9093,7 @@ static void usage(void)
          "  --vst-plugin FILE         bridge one VST2 DLL or native program\n"
          "  --modern-vst-plugin FILE  bridge a VST3 plugin (64-bit, via bundled host)\n"
          "  --multiple-vsts [DIRS]    scan dirs for VSTs/native programs (default: .)\n"
-         "  --fx-clip N=EFFECT[=VALUE]  extra effect on video clip N (tv wavev invert gray hue sat punch ...)\n"
+         "  --fx-clip N=EFFECT[=VALUE]  extra effect on video clip N (tv wavev invert gray hue sat punch ripple ...)\n"
          "  --last-in-front  --blend TRACK=MODE  --font FILE  --coord WxH  --time-unit N (default 1e7)\n"
          "\n"
          "render / frame options:\n"
@@ -9090,7 +9183,9 @@ static void usage(void)
          "    aeghost=AMOUNT,RADIUS,R,G,B linedraw=MODE,R,G,B,STRENGTH glowpro=RADIUS,INTENSITY,R,G,B\n"
          "    wiggle=AMOUNT,FREQ,SPEED fisheye=AMOUNT,CX,CY duochrome=R0,G0,B0,R1,G1,B1[,MIX]\n"
          "    3dshadow=SCALE,DX%,DY%,DEPTH%,LAYERS,BLUR%,OPACITY  floating card with an extruded shadow\n"
-         "    deform=14 values|divided|multiplied|shear-horizontally|... vswirl=AMOUNT,CX,CY,SX,SY vwave=FX,FY,AX,AY,PHX,PHY\n"
+         "    deform=14 values|divided|multiplied|shear-horizontally|...\n"
+         "    vswirl=AMOUNT,CX,CY,SX,SY[,LINEAR]  Vegas Swirl (LINEAR=1: linear falloff)\n"
+         "    vwave=FX,FY,AX,AY,PHX,PHY  Vegas Wave      ripple=AMP,HZ,WAVELENGTH,CX,CY,PHASE\n"
          "    cookie=SHAPE,METHOD,SIZE,FEATHER,BORDER,REPX,REPY,CX,CY,R,G,B\n"
          "    spherize=AMOUNT,CX,CY,SX,SY vpinch=AMOUNT,CX,CY,SX,SY\n"
          "    timecode=FORMAT,HALIGN,VALIGN,WIDTH,HEIGHT   event timecode overlay\n"
