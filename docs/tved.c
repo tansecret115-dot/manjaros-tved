@@ -175,6 +175,16 @@ static int parse_num(const char *s, double *out)
     return 1;
 }
 
+/* true/false words accepted anywhere a numeric fx argument is read */
+static int fx_bool_word(const char *s, int *out)
+{
+    if (!strcasecmp(s, "true") || !strcasecmp(s, "t") || !strcasecmp(s, "yes") ||
+        !strcasecmp(s, "y") || !strcmp(s, "+") || !strcasecmp(s, "on")) { *out = 1; return 1; }
+    if (!strcasecmp(s, "false") || !strcasecmp(s, "f") || !strcasecmp(s, "no") ||
+        !strcasecmp(s, "n") || !strcmp(s, "-") || !strcasecmp(s, "off")) { *out = 0; return 1; }
+    return 0;
+}
+
 /* ------------------------------------------------------------- the model */
 
 enum { K_VIDEO, K_AUDIO, K_COLOR, K_NOISE, K_TEXT };
@@ -442,7 +452,11 @@ static int fx_parse_nums(const char *s, double *v, int max)
     char buf[16384];
     snprintf(buf, sizeof buf, "%s", s);
     for (char *t = strtok(buf, ","); t; t = strtok(NULL, ",")) {
-        if (n >= max || !parse_num(t, &v[n])) return -1;
+        if (n >= max) return -1;
+        int b;
+        if (parse_num(t, &v[n])) { }
+        else if (fx_bool_word(t, &b)) v[n] = b;
+        else return -1;
         n++;
     }
     return n;
@@ -486,6 +500,25 @@ static const char *deform_preset_name(const double *p)
         if (same) return DEFORM_PRESETS[i].name;
     }
     return NULL;
+}
+
+/* Read a true/false token from a comma-separated fx argument list. Numeric values
+ * keep the value already parsed by fx_parse_nums(); words are accepted too. */
+static int fx_bool_token(const char *params, int idx, int dflt)
+{
+    if (!params) return dflt;
+    const char *p = params;
+    for (int i = 0; i < idx; i++) {
+        p = strchr(p, ',');
+        if (!p) return dflt;
+        p++;
+    }
+    char tok[16];
+    size_t n = 0;
+    while (*p && *p != ',' && n + 1 < sizeof tok) tok[n++] = *p++;
+    tok[n] = 0;
+    int b;
+    return fx_bool_word(tok, &b) ? b : dflt;
 }
 
 /* fx="name[:p1,p2,...]" - one effect, so a project can use every effect in the importer's
@@ -767,10 +800,23 @@ static int fx_parse(Project *P, int ln, Clip *c, const char *s)
     else if (!strcmp(n, "swirl") || !strcmp(n, "vswirl")) {
         f->type = FXE_SWIRL; q[0] = nv > 0 ? q[0] : 0;
         q[3] = nv > 3 ? q[3] : 1; q[4] = nv > 4 ? q[4] : 1;
-        q[5] = nv > 5 ? (q[5] != 0) : 0;      /* linear falloff instead of squared */
+        q[5] = nv > 5 ? fx_bool_token(params, 5, q[5] != 0) : 0; /* linear falloff */
     }
     else if (!strcmp(n, "wave") || !strcmp(n, "vwave")) {
-        f->type = FXE_WAVE; for (int k = 0; k < 6; k++) q[k] = nv > k ? q[k] : 0;
+        f->type = FXE_WAVE;
+        if (nv > 6) {
+            /* H_SPEED,H_FREQ,H_AMP,H_PHASE,V_SPEED,V_FREQ,V_AMP,V_PHASE[,SEPARATE[,NO_CLIP]] */
+            for (int k = 0; k < 8; k++) q[k] = nv > k ? q[k] : 0;
+            q[8] = nv > 8 ? fx_bool_token(params, 8, q[8] != 0) : 0;
+            q[9] = nv > 9 ? fx_bool_token(params, 9, q[9] != 0) : 0;
+        } else {
+            /* VEGAS stores VF,HF,VA,HA,VP,HP; keep that six-number form working. */
+            double old[6] = {0, 0, 0, 0, 0, 0};
+            for (int k = 0; k < 6; k++) old[k] = nv > k ? q[k] : 0;
+            q[0] = 0; q[1] = old[0]; q[2] = old[2]; q[3] = old[4];
+            q[4] = 0; q[5] = old[1]; q[6] = old[3]; q[7] = old[5];
+            q[8] = 0; q[9] = 0;
+        }
     }
     else if (!strcmp(n, "ripple") || !strcmp(n, "stripple") || !strcmp(n, "warpwaves") ||
              !strcmp(n, "s_warpwaves")) {
@@ -2714,14 +2760,24 @@ static void fx_geq_swirl(Str *f, const Fx *e, int w, int h)
     sfree(&r); sfree(&ang); sfree(&fade);
 }
 
-static void fx_geq_wave(Str *f, const Fx *e, int w, int h)
+static void fx_geq_wave(Str *f, const Fx *e, int w, int h, double tofs)
 {
-    double wv = e->p[0], wh = e->p[1], av = e->p[2], ah = e->p[3], pv = e->p[4], ph = e->p[5];
-    sa(f, ",format=yuva444p,scale=640:640,geq='p("
-          "X-((sin((%.9g)+(Y/H)*(PI*%.9g)))*(-15*%.9g*40)),"
-          "Y-((sin((%.9g)+(X/W)*(PI*%.9g)))*(-15*%.9g*40))"
-          ")':a='alpha(X,Y)',scale=%d:%d,format=yuva420p",
-       pv, wv, av, ph, wh, ah, w, h);
+    double hs = e->p[0], hf = e->p[1], ha = e->p[2], hp = e->p[3];
+    double vs = e->p[4], vf = e->p[5], va = e->p[6], vp = e->p[7];
+    int separate = e->p[8] != 0, noclip = e->p[9] != 0;
+    Str he = {0}, ve = {0};
+    if (noclip) sa(f, ",drawbox=t=1");
+    sa(f, ",format=yuva444p16le,scale=640:640");
+    sa(&he, "sin(5*%.9g*(T+%.9g)+%.9g+(Y/H)*(PI*%.9g))*(-600*%.9g)", hs, tofs, hp, hf, ha);
+    sa(&ve, "sin(5*%.9g*(T+%.9g)+%.9g+(X/W)*(PI*%.9g))*(-600*%.9g)", vs, tofs, vp, vf, va);
+    if (separate) {
+        sa(f, ",geq='p(X-(%s),Y)':a='alpha(X,Y)'", he.s);
+        sa(f, ",geq='p(X,Y-(%s))':a='alpha(X,Y)'", ve.s);
+    } else {
+        sa(f, ",geq='p(X-(%s),Y-(%s))':a='alpha(X,Y)'", he.s, ve.s);
+    }
+    sa(f, ",scale=%d:%d,setsar=1:1,format=yuva420p", w, h);
+    sfree(&he); sfree(&ve);
 }
 
 static void fx_geq_ripple(Str *f, const Fx *e, double tofs)
@@ -2857,9 +2913,9 @@ static void effects(Str *f, Project *P, Clip *c, int w, int h, const char *workd
             fx_geq_swirl(f, e, w, h);
             break;
         case FXE_WAVE:
-            if ((fabs(e->p[0]) < 1e-6 && fabs(e->p[1]) < 1e-6) ||
-                (fabs(e->p[2]) < 1e-9 && fabs(e->p[3]) < 1e-9)) break;
-            fx_geq_wave(f, e, w, h);
+            if ((fabs(e->p[1]) < 1e-6 || fabs(e->p[2]) < 1e-9) &&
+                (fabs(e->p[5]) < 1e-6 || fabs(e->p[6]) < 1e-9)) break;
+            fx_geq_wave(f, e, w, h, tofs);
             break;
         case FXE_DEFORM:
         case FXE_RADIALPIXELATE: {
@@ -6927,7 +6983,14 @@ static void parse_vfx_one(const uint8_t *b, size_t bl, VFx *v)
                     int zero = 1;
                     if (deform) { if (v->prm[0] == 0) zero = 1; else for (int k = 4; k < 14; k++) if (v->prm[k] != 0) zero = 0; }
                     else if (swirl) zero = v->prm[0] == 0;
-                    else zero = (v->prm[2] == 0 || v->prm[0] == 0) && (v->prm[3] == 0 || v->prm[1] == 0);
+                    else {
+                        double old[6];
+                        for (int k = 0; k < 6; k++) old[k] = v->prm[k];
+                        v->prm[0] = 0; v->prm[1] = old[0]; v->prm[2] = old[2]; v->prm[3] = old[4];
+                        v->prm[4] = 0; v->prm[5] = old[1]; v->prm[6] = old[3]; v->prm[7] = old[5];
+                        v->prm[8] = 0; v->prm[9] = 0;
+                        zero = (v->prm[2] == 0 || v->prm[1] == 0) && (v->prm[6] == 0 || v->prm[5] == 0);
+                    }
                     if (zero) v->type = VFX_NOOP;
                 }
             }
@@ -8014,7 +8077,13 @@ static void emit_vfx(Str *b, const VFx *v)
     case FXE_WAVE_PIX: sa(b, " fx=\"wavepix:%.9g,%.9g\"", q[0], q[1]); break;
     case FXE_SHARPEN: sa(b, " fx=\"sharpen:%.9g\"", q[0]); break;
     case FXE_EDGES: sa(b, " fx=\"edges\""); break;
-    case FXE_WAVE: sa(b, " fx=\"vwave:%.9g,%.9g,%.9g,%.9g,%.9g,%.9g\"", q[0], q[1], q[2], q[3], q[4], q[5]); break;
+    case FXE_WAVE:
+        if (q[0] == 0 && q[4] == 0 && q[8] == 0 && q[9] == 0)
+            sa(b, " fx=\"vwave:%.9g,%.9g,%.9g,%.9g,%.9g,%.9g\"", q[1], q[5], q[2], q[6], q[3], q[7]);
+        else
+            sa(b, " fx=\"vwave:%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%d,%d\"",
+               q[0], q[1], q[2], q[3], q[4], q[5], q[6], q[7], q[8] != 0, q[9] != 0);
+        break;
     case FXE_RIPPLE: sa(b, " fx=\"ripple:%.9g,%.9g,%.9g,%.9g,%.9g,%.9g\"", q[0], q[1], q[2], q[3], q[4], q[5]); break;
     case FXE_COOKIE:
         sa(b, " fx=\"cookie:%d,%d,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g\"",
@@ -9185,7 +9254,9 @@ static void usage(void)
          "    3dshadow=SCALE,DX%,DY%,DEPTH%,LAYERS,BLUR%,OPACITY  floating card with an extruded shadow\n"
          "    deform=14 values|divided|multiplied|shear-horizontally|...\n"
          "    vswirl=AMOUNT,CX,CY,SX,SY[,LINEAR]  Vegas Swirl (LINEAR=1: linear falloff)\n"
-         "    vwave=FX,FY,AX,AY,PHX,PHY  Vegas Wave      ripple=AMP,HZ,WAVELENGTH,CX,CY,PHASE\n"
+         "    vwave=H_SPEED,H_FREQ,H_AMP,H_PHASE,V_SPEED,V_FREQ,V_AMP,V_PHASE[,SEPARATE[,NO_CLIP]]\n"
+         "             Vegas Wave; six-value VF,HF,VA,HA,VP,HP is also accepted; flags accept 0/1 or true/false\n"
+         "    ripple=AMP,HZ,WAVELENGTH,CX,CY,PHASE  radial ripple\n"
          "    cookie=SHAPE,METHOD,SIZE,FEATHER,BORDER,REPX,REPY,CX,CY,R,G,B\n"
          "    spherize=AMOUNT,CX,CY,SX,SY vpinch=AMOUNT,CX,CY,SX,SY\n"
          "    timecode=FORMAT,HALIGN,VALIGN,WIDTH,HEIGHT   event timecode overlay\n"
