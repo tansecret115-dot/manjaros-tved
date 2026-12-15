@@ -2722,7 +2722,9 @@ static void grad_chan_expr(Str *b, int n, const double *v, const char *tc)
 static void fx_geq_pinch(Str *f, const Fx *e)
 {
     double S = e->p[0], cx = e->p[1], cy = e->p[2];
-    double sx = fmax(fabs(e->p[3]), 1e-6), sy = fmax(fabs(e->p[4]), 1e-6);
+    /* VEGAS scale 1.0 reaches the frame edge; the geq formula's x-scale is in
+     * half-frame units, so 1.0 -> 0.5 and 0.5 -> 0.25. */
+    double sx = 0.5 * fmax(fabs(e->p[3]), 1e-6), sy = 0.5 * fmax(fabs(e->p[4]), 1e-6);
     sa(f, ",format=yuva444p16le,geq='p("
           "W*%.9g+(X-W*%.9g)*(1-(%.9g/4*PI)*pow(1-pow(min(hypot((X-W*%.9g)/(W*%.9g),(Y-H*%.9g)/(H*%.9g)),1),2),2)),"
           "H*%.9g+(Y-H*%.9g)*(1-(%.9g/4*PI)*pow(1-pow(min(hypot((X-W*%.9g)/(W*%.9g),(Y-H*%.9g)/(H*%.9g)),1),2),2))"
@@ -2733,7 +2735,8 @@ static void fx_geq_pinch(Str *f, const Fx *e)
 static void fx_geq_spherize(Str *f, const Fx *e, int w, int h)
 {
     double S = e->p[0], cx = e->p[1], cy = e->p[2];
-    double sx = fmax(fabs(e->p[3]), 1e-6), sy = fmax(fabs(e->p[4]), 1e-6);
+    /* VEGAS Scaling 1.0 = frame edge; the geq scale is in half-frame units. */
+    double sx = 0.5 * fmax(fabs(e->p[3]), 1e-6), sy = 0.5 * fmax(fabs(e->p[4]), 1e-6);
     sa(f, ",format=yuva444p16le,scale=%d:%d,geq='if(lte(hypot((X-W*%.9g)/%.9g,(Y-H*%.9g)/%.9g),min(W,H)),p("
           "W*%.9g+(X-W*%.9g)*max(1-%.9g*(1-(hypot((X-W*%.9g)/%.9g,(Y-H*%.9g)/%.9g)/min(W,H))),0),"
           "H*%.9g+(Y-H*%.9g)*max(1-%.9g*(1-(hypot((X-W*%.9g)/%.9g,(Y-H*%.9g)/%.9g)/min(W,H))),0)),p(X,Y))'"
@@ -2745,7 +2748,8 @@ static void fx_geq_spherize(Str *f, const Fx *e, int w, int h)
 static void fx_geq_swirl(Str *f, const Fx *e, int w, int h)
 {
     double S = e->p[0], cx = 0.5 + 0.5 * e->p[1], cy = 0.5 - 0.5 * e->p[2];
-    double sx = fmax(fabs(e->p[3]), 0.001), sy = fmax(fabs(e->p[4]), 0.001);
+    /* VEGAS Scaling 1.0 = frame edge; the geq scale is in half-frame units. */
+    double sx = 0.5 * fmax(fabs(e->p[3]), 0.001), sy = 0.5 * fmax(fabs(e->p[4]), 0.001);
     int pw = e->p[5] != 0 ? 1 : 2;
     Str r = {0}, ang = {0}, fade = {0};
     sa(&r, "hypot((X-W*%.9g)/%.9g,(Y-H*%.9g)/%.9g)", cx, sx, cy, sy);
@@ -9259,6 +9263,7 @@ static void usage(void)
          "    ripple=AMP,HZ,WAVELENGTH,CX,CY,PHASE  radial ripple\n"
          "    cookie=SHAPE,METHOD,SIZE,FEATHER,BORDER,REPX,REPY,CX,CY,R,G,B\n"
          "    spherize=AMOUNT,CX,CY,SX,SY vpinch=AMOUNT,CX,CY,SX,SY\n"
+         "             SX/SY are VEGAS Scaling: 1.0 reaches the frame edge, 0.5 is half frame\n"
          "    timecode=FORMAT,HALIGN,VALIGN,WIDTH,HEIGHT   event timecode overlay\n"
          "    vpixelate=BX,BY  Vegas pixel blocks     film=0..7  Film Effects / NewBlue film looks\n"
          "    radialpixelate=LEVEL,CX,CY,TYPE  radial (0) / concentric (1) pixelate\n"
