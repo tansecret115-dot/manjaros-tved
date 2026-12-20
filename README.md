@@ -31,7 +31,7 @@ It also includes a VEGAS-style TUI with a live preview, timeline, clip trimming,
 - **Keyframed effect import** — `--enable-extra-keyframes` samples almost every animated OFX effect parameter, including Pan/Crop and track effects, into short interpolated segments.
 - **Third-party import approximations** — NewBlue, Sapphire, Boris FX, Red Giant, and HitFilm plugins map to the closest native tved effect instead of being dropped.
 - **3D Shadow** — a floor-level shadow/extrusion card for layered roomscan-style panels.
-- **Audio effects** — vibrato, tremolo, echo, reverb, chorus, flanger, phaser, bitcrush, EQ, filters, fades, multi-voice pitch mixing, and optional Windows VST2/VST3 bridging through Wine.
+- **Audio effects** — vibrato, tremolo, echo, reverb, chorus, flanger, phaser, bitcrush, EQ, filters, fades, and multi-voice pitch mixing.
 - **Terminal timeline editor** — VEGAS-like layout, live preview, mouse and keyboard editing.
 - **Fast ffmpeg rendering** — chunked, optionally parallel, with hardware encoder support.
 - **Single C file** — no build system, no runtime dependencies beyond ffmpeg/ffprobe.
@@ -43,7 +43,6 @@ It also includes a VEGAS-style TUI with a live preview, timeline, clip trimming,
 - For MP4 output: an ffmpeg build with `libx264` and AAC
 - ffmpeg's `rubberband` filter for high-quality and keyframed pitch shifting
 - Optional: the external `multipitch` tool for `multipitch=` audio clips
-- Optional: Wine plus the bundled `vsthost32.exe` / `vsthost64.exe` / `vst3host64.exe` for VST processing
 - A terminal with Unicode support for the TUI
 
 ## Build
@@ -51,15 +50,6 @@ It also includes a VEGAS-style TUI with a live preview, timeline, clip trimming,
 ```sh
 cc -O2 -Wall -Wextra -o tved tved.c -lm
 ```
-
-Optional VST bridge hosts (they are already included in this repository; rebuild them with MinGW after changing the host sources):
-
-```sh
-i686-w64-mingw32-gcc -O2 -o vsthost32.exe vsthost.c -lole32 -loleaut32 -luuid
-x86_64-w64-mingw32-gcc -O2 -o vsthost64.exe vsthost.c -lole32 -loleaut32 -luuid
-```
-
-`vst3host64.exe` is built from `vst3host.cpp` and the Steinberg VST3 SDK. On Arch, install `vst3sdk` and `mingw-w64-gcc`, then run `./build-vst3host.sh`. Set `VST3SDK=/path/to/vst3sdk` if the SDK is somewhere else.
 
 ## Install
 
@@ -133,79 +123,6 @@ audio 2 0 4 clip multipitch=-12,0,12
 ```
 
 tved looks for `multipitch` next to its own executable, in `PATH`, in common install locations, and at `~/IronVideo/editor/multipitch`. If it is not found, tved downloads it into `~/.cache/tved/multipitch`; if that download fails, rendering stops with an error. Override the search with `TVED_MULTIPITCH=/path/to/multipitch`. The source audio is preprocessed once per source/voice list, so a long source can take a while.
-
-### VST bridge
-
-Windows VST2 and VST3 effects can be used when the matching plugin is supplied explicitly:
-
-```sh
-./tved render project.veg --all-media clip.mp4 -o out.mp4 \
-  --vst-plugin "/mnt/OS/Program Files (x86)/VstPlugins/CMT_Bitcrusher_2/CMT_Bitcrusher_2.dll"
-
-./tved render project.tved -o out.mp4 \
-  --modern-vst-plugin "/mnt/OS/Program Files (x86)/VstPlugins/64 bit/ElastiquePitchV2.vst3"
-
-./tved import project.veg --vst-plugin plugin.dll -o project.tved
-```
-
-`--modern-vst-plugin` accepts a `.vst3` bundle or the module binary inside it. For a bundle, tved resolves `Contents/x86_64-win/*.vst3` automatically. 32-bit VST3 modules are not supported yet.
-
-`--multiple-vsts` scans the current directory when it has no value, or a comma-separated list of directories:
-
-```sh
-./tved render project.tved -o out.mp4 --multiple-vsts
-./tved render project.tved -o out.mp4 --multiple-vsts "/path/one,/path/two"
-```
-
-Matching rules:
-
-- Plugin and effect names are normalized, case-insensitive, and punctuation-insensitive.
-- `IL Vocodex` also matches `IL Vocodex (demo)` / `IL Vocodex (Old Version)`.
-- `OrangeVocoder`, `Orange Vocoder`, and VEGAS's registered name `Effect` are treated as the same plugin family.
-- Partial matches such as `Frequency Shifter` ↔ `Full Bucket Frequency Shifter` are accepted.
-- If a project effect has no matching plugin, it is skipped and rendering continues.
-- If no VST arguments are supplied, all VST effects are ignored.
-- If a plugin produces an all-silent output, the dry audio is kept and that effect is skipped; a broken plugin cannot silence a clip.
-
-VST effects are read from the audio plug-in chains of `.veg` files and preserved as `vstfx="Name"` options in the generated `.tved` file. Existing speed, pitch, multipitch, volume, and native audio effects still apply afterward.
-
-Saved VST2 preset state from `.veg` files is decoded and preserved in generated `.tved` files:
-
-- `vstpreset="Name"` — saved preset/program name.
-- `vstset="0=0.5;1=1.0;..."` — saved parameter values (`FxCk`/`.fxp` program presets).
-- `vstchunk="<base64>"` — saved plugin program chunk (`FPCh`/`.fxp` chunks).
-
-The same `CcnK` + `FPCh`/`FxCk` layout is used by standard VST2 `.fxp` presets, so project presets and external `.fxp` files decode with the same rules. IL Vocodex needs its modulator input enabled to produce sound; tved appends the compatibility setting after the saved state, so the clip self-vocodes when the project sidechain is unavailable. VST3 saved state is not decoded yet; VST3 plugins currently use their default preset.
-
-### Standalone Linux program backends
-
-The standalone effect programs are used when they are present. tved looks for these names next to its own executable, in `~/IronVideo/editor`, and in `TVED_PROGRAMS` (colon/comma-separated directories):
-
-- `ov` — Orange Vocoder
-- `vocodex` — IL Vocodex
-- `4orm` — 4ormulator
-- `grumble` — tb_grumblebum
-- `vocoder` — generic vocoder fallback
-
-Any `--vst-plugin`, `--modern-vst-plugin`, or `--multiple-vsts` argument enables the bridge; matching native programs are preferred, and the Wine VST is used as a fallback. You can also pass a program directly:
-
-```sh
-./tved render project.tved -o out.mp4 --vst-plugin /home/beebo/IronVideo/editor/ov
-./tved render project.tved -o out.mp4 --multiple-vsts /home/beebo/IronVideo/editor
-```
-
-Saved preset names are passed to `ov` and `vocodex`; `4orm` uses `-e N` from the saved `Init N` name, and `grumble` uses its `init` preset. The native programs are static Linux executables, so they do not need Wine.
-
-Other programs found in the editor folder:
-
-- `elastique` / `elastique36` — native Elastique pitch shifter; VST3 Elastique still uses the VST3 host because the saved VST3 pitch state is not decoded.
-- `mp` — a duplicate copy of `4orm`.
-- `p1280f9484v` / `p1280fe520v` — video-effect programs, not VST audio effects.
-- `multipitch` — already supported by `--enable-multipitch`.
-
-If no VST argument is supplied, neither VST nor native program processing is enabled.
-
-**Current limits:** VST2 and VST3 hosting use the included Windows host executables under Wine. VST3 support is 64-bit only. VST3 saved presets are not decoded yet. VST failures and silent outputs are logged, and the render continues with the dry audio. Native program availability depends on the programs being installed next to tved or in `TVED_PROGRAMS`.
 
 ```text
 video 2 0 3 clip in=2 x=880 y=40 w=360 h=202 opacity=0.9
@@ -350,9 +267,6 @@ Common options:
 - `--seek` — per-clip input seeking for media from all over a long file
 - `--music FILE` — replace all MP3/WAV music media with one file
 - `--enable-multipitch` — allow `multipitch=` audio clips
-- `--vst-plugin FILE` — bridge one Windows VST2 DLL
-- `--modern-vst-plugin FILE` — bridge one 64-bit VST3 bundle/file
-- `--multiple-vsts [DIRS]` — scan current dir or comma-separated dirs for VSTs
 - `--no-audio`, `--keep`, `--print`
 
 ## Exporting a standalone shell script
@@ -389,7 +303,7 @@ Everything except the source media is embedded in the script. Multipitch audio i
 - Some NewBlue/third-party looks are approximated by preset name because their original engines are not available.
 - Complex effect chains, especially per-pixel warps and blurs, can render slowly at high resolution.
 - `pitch rubberband` requires ffmpeg's rubberband filter; keyframed `pitchkey` also requires it for smooth updates.
-- `multipitch` is external and gated behind `--enable-multipitch`; VST support is not implemented yet.
+- `multipitch` is external and gated behind `--enable-multipitch`.
 - `.veg` files often reference Windows paths; use the media replacement options above.
 - The TUI is designed for a reasonably large terminal. Smaller windows still work but hide some detail.
 
