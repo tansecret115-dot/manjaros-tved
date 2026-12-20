@@ -233,12 +233,14 @@ typedef struct {
     int ip[4];
     float mtx[12];
     int nstops;
-    double stop_pos[8], stop_rgb[8][3], stop_a[8];
+    double stop_pos[9], stop_rgb[9][3], stop_a[9];
     int ncurve[4], curve_hok[4];
     float curve_x[4][16], curve_y[4][16];
     float curve_ix[4][16], curve_iy[4][16], curve_ox[4][16], curve_oy[4][16];
     char name[80];
 } Fx;
+
+static const double TV_DEFAULT[8] = { 1.6, 0.32, 0.66, 1.0, 1.0, 0.15, 0.5, 0.0 };
 
 typedef struct {
     int kind, line, track;
@@ -599,8 +601,8 @@ static int fx_parse(Project *P, int ln, Clip *c, const char *s)
         f->ip[0] = !strcmp(n, "gradadd") || !strcmp(n, "gradientadd");
         int ns = nv > 1 ? (int)q[1] : 0;
         int stride = (ns > 0 && nv == 2 + ns * 5) ? 5 : 4;
-        if (ns < 1 || ns > 8 || nv != 2 + ns * stride) {
-            perr(P, ln, "fx=gradient needs amount,count,pos,r,g,b[,a],... (up to 8 stops)");
+        if (ns < 1 || ns > 9 || nv != 2 + ns * stride) {
+            perr(P, ln, "fx=gradient needs amount,count,pos,r,g,b[,a],... (up to 9 stops)");
             c->nfx--; return 0;
         }
         q[0] = fx_clamp(q[0], 0, 1);
@@ -668,7 +670,7 @@ static int fx_parse(Project *P, int ln, Clip *c, const char *s)
     else if (!strcmp(n, "newspaper") || !strcmp(n, "newsprint")) {
         f->type = FXE_NEWSPRINT;
         f->ip[0] = nv > 0 ? (int)fx_clamp(q[0], 0, 2) : 1;
-        f->p[0] = nv > 1 ? fx_clamp(q[1], 0.01, 1) : 0.12;
+        f->p[0] = nv > 1 ? fx_clamp(q[1], 0, 1) : 0.25;
     }
     else if (!strcmp(n, "lightrays") || !strcmp(n, "lightray")) {
         f->type = FXE_LIGHTRAYS;
@@ -851,7 +853,8 @@ static int fx_parse(Project *P, int ln, Clip *c, const char *s)
     else if (!strcmp(n, "tv") || !strcmp(n, "tvlook") || !strcmp(n, "badsync")) {
         f->type = FXE_TV;
         f->ip[0] = !strcmp(n, "tvlook") ? 1 : !strcmp(n, "badsync") ? 2 : 0;
-        for (int k = 0; k < 8; k++) q[k] = nv > k ? q[k] : 0;
+        for (int k = 0; k < 8; k++) if (k >= nv) q[k] = TV_DEFAULT[k];
+        q[0] = fx_clamp(q[0], 1, 4);
     }
     else if (!strcmp(n, "wavev")) { f->type = FXE_WAVEV; q[0] = nv ? q[0] : 1; }
     else if (!strcmp(n, "invlum")) { f->type = FXE_INVLUM; q[0] = nv ? q[0] : 1; }
@@ -953,6 +956,14 @@ static int fx_parse(Project *P, int ln, Clip *c, const char *s)
         f->type = FXE_FILM; q[0] = nv > 0 ? (int)q[0] : 0;
         if (q[0] < 0) q[0] = 0;
         if (q[0] > 7) q[0] = 7;
+    }
+    else if (!strcmp(n, "film2")) {
+        f->type = FXE_FILM; f->ip[0] = 1;
+        double d[6] = {0.15, 0.35, 0.352941, 0.717647, 0.74902, 1};
+        for (int k = 0; k < 6; k++) q[k] = nv > k ? q[k] : d[k];
+        q[0] = fx_clamp(q[0], 0, 1); q[1] = fx_clamp(q[1], 0, 1);
+        for (int k = 2; k < 5; k++) q[k] = fx_clamp(q[k], 0, 1);
+        q[5] = q[5] != 0;
     }
     else if (!strcmp(n, "mirror")) {
         f->type = FXE_MIRROR; q[0] = nv ? q[0] : 1;
@@ -1201,7 +1212,7 @@ static void parse_clip(Project *P, int ln, char **t, int n)
         else if (!strcmp(k, "tv")) {
             applies = kind == K_VIDEO;
             ok = parse_num(v, &d) && (d == 0 || d == 1);
-            if (ok && d != 0) { Fx *f = fx_new(&c); f->type = FXE_TV; f->p[0] = 1; }
+            if (ok && d != 0) { Fx *f = fx_new(&c); f->type = FXE_TV; for (int k = 0; k < 8; k++) f->p[k] = TV_DEFAULT[k]; }
         }
         else if (!strcmp(k, "wavev")) {
             applies = kind == K_VIDEO;
@@ -2205,6 +2216,61 @@ static double fx_curve_eval(const Fx *f, int ch, double t)
     return fx_clamp(by, 0, 1);
 }
 
+/* Gradient Map's spline: VEGAS/BananaV's piecewise cubic through the stops,
+ * with handles 0.8 of the way from a straight line to a smooth curve. */
+static void fx_grad_handle(const double *t, const double *v, int nch, int ia, int ib, int ic,
+                           double *ht, double *hv)
+{
+    double d1 = 0, d2 = 0;
+    for (int c = 0; c < nch; c++) {
+        double x = v[ib * nch + c] - v[ia * nch + c]; d1 += x * x;
+        double y = v[ic * nch + c] - v[ib * nch + c]; d2 += y * y;
+    }
+    d1 = sqrt(d1); d2 = sqrt(d2);
+    if (d1 < 1e-12 && d2 < 1e-12) {
+        *ht = t[ib];
+        for (int c = 0; c < nch; c++) hv[c] = v[ib * nch + c];
+        return;
+    }
+    double f, g;
+    if (d2 <= d1) { f = (d2 / d1) * 0.5 + 1.0; g = 0.5; }
+    else { f = 1.5; g = (d1 / d2) * 0.5; }
+    double p = (t[ib] - t[ia]) * f + t[ia];
+    double q = (t[ic] - t[ib]) * g + t[ib];
+    *ht = (p + q) * 0.5;
+    for (int c = 0; c < nch; c++) {
+        double x = v[ia * nch + c], y = v[ib * nch + c], z = v[ic * nch + c];
+        p = (y - x) * f + x;
+        q = (z - y) * g + y;
+        hv[c] = (p + q) * 0.5;
+    }
+}
+
+static void fx_grad_bezier(const double *t, const double *v, int n, int nch, int i, double x, double *out)
+{
+    if (n <= 1 || i <= 0 || i >= n) {
+        int k = i <= 0 ? 0 : n - 1;
+        for (int c = 0; c < nch; c++) out[c] = v[k * nch + c];
+        return;
+    }
+    int i0 = i - 2; if (i0 < 0) i0 = 0;
+    int i1 = i - 1, i2 = i;
+    int i3 = i + 1; if (i3 >= n) i3 = n - 1;
+    double h1t, h1[4], h2t, h2[4];
+    fx_grad_handle(t, v, nch, i0, i1, i2, &h1t, h1);
+    fx_grad_handle(t, v, nch, i3, i2, i1, &h2t, h2);
+    double span = t[i2] - t[i1];
+    double s = span > 1e-9 ? fx_clamp((x - t[i1]) / span, 0, 1) : 0;
+    double r = 1 - s;
+    for (int c = 0; c < nch; c++) {
+        double a0 = v[i1 * nch + c], a1 = v[i2 * nch + c];
+        double l1 = a0 + (a1 - a0) / 3.0, l2 = a1 + (a0 - a1) / 3.0;
+        double c1 = l1 + (h1[c] - l1) * 0.8;
+        double c2 = l2 + (h2[c] - l2) * 0.8;
+        out[c] = r * r * r * a0 + 3 * r * r * s * c1 + 3 * r * s * s * c2 + s * s * s * a1;
+    }
+}
+
 /* one point effect on one RGB triple, exactly the shader's maths (clamped like saturate()) */
 static void fx_point(const Fx *f, double c[3])
 {
@@ -2294,31 +2360,33 @@ static void fx_point(const Fx *f, double c[3])
     }
     case FXE_GRADIENT: {
         double in[3] = { c[0], c[1], c[2] };
-        double l = 0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2], g[3], ga = 1;
-        int k = 0;
-        while (k + 1 < f->nstops && f->stop_pos[k + 1] < l) k++;
-        if (f->nstops < 1) { g[0] = g[1] = g[2] = l; ga = 1; }
-        else if (l <= f->stop_pos[0] || f->nstops == 1) {
+        double l = 0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2];
+        double g[3] = { l, l, l }, ga = 1;
+        int n = f->nstops;
+        if (n == 1) {
             for (int i = 0; i < 3; i++) g[i] = f->stop_rgb[0][i];
             ga = f->stop_a[0];
+        } else if (n >= 2) {
+            double at[9], av[9], cv[27];
+            for (int k = 0; k < n; k++) {
+                at[k] = f->stop_pos[k];
+                av[k] = f->stop_a[k];
+                for (int ch = 0; ch < 3; ch++) cv[k * 3 + ch] = f->stop_rgb[k][ch] * f->stop_a[k];
+            }
+            int i = 0;
+            while (i < n && at[i] <= l) i++;
+            double alpha, col[3];
+            fx_grad_bezier(at, av, n, 1, i, l, &alpha);
+            fx_grad_bezier(at, cv, n, 3, i, l, col);
+            ga = fx_clamp(alpha, 0, 1);
+            for (int ch = 0; ch < 3; ch++) g[ch] = fx_clamp(col[ch], 0, ga);
         }
-        else if (k + 1 >= f->nstops) {
-            for (int i = 0; i < 3; i++) g[i] = f->stop_rgb[f->nstops - 1][i];
-            ga = f->stop_a[f->nstops - 1];
-        }
-        else {
-            double span = f->stop_pos[k + 1] - f->stop_pos[k], u = span > 1e-6 ? (l - f->stop_pos[k]) / span : 1;
-            for (int i = 0; i < 3; i++) g[i] = f->stop_rgb[k][i] + (f->stop_rgb[k + 1][i] - f->stop_rgb[k][i]) * u;
-            ga = f->stop_a[k] + (f->stop_a[k + 1] - f->stop_a[k]) * u;
-        }
-        for (int i = 0; i < 3; i++) g[i] = fx_clamp(g[i], 0, 1);
-        /* Flag-1 presets (Warm/Cool) are light overlays; the others replace the picture,
-         * with the stop alpha blending them over the source. */
-        if (f->ip[0]) for (int i = 0; i < 3; i++) g[i] = fx_clamp(in[i] + g[i], 0, 1);
         double amount = p[0];
-        for (int i = 0; i < 3; i++) {
-            double o = in[i] + (g[i] - in[i]) * ga;
-            c[i] = in[i] + (o - in[i]) * amount;
+        if (f->ip[0]) {
+            for (int i = 0; i < 3; i++) c[i] = fx_clamp(in[i] + g[i] * amount, 0, 1);
+        } else {
+            double k = ga * amount;
+            for (int i = 0; i < 3; i++) c[i] = fx_clamp(in[i] * (1 - k) + g[i] * k, 0, 1);
         }
         break;
     }
@@ -2417,6 +2485,35 @@ static void fx_label(char *b, size_t n, int lbl, int idx, const char *suf)
     snprintf(b, n, "fx%d_%d%s", lbl, idx, suf);
 }
 
+/* SandBox/VEGAS Deform map (measured): output pixel -> source pixel, both
+ * counted in whole pixels with the first pixel's middle at 0. */
+static int fx_deform_back(const double *p, int w, int h, double x, double y, double *sx, double *sy)
+{
+    double hw = w / 2.0, hh = h / 2.0;
+    x -= p[12]; y -= p[13];
+    double t = x * p[3];
+    x -= y * p[2];
+    y -= t;
+    double across = y * ((p[5] - p[4]) / h) + p[4];
+    if (across <= 1e-6) return 0;
+    x = ((x - hw) * hw) / across + hw;
+    double up = x * ((p[7] - p[6]) / w) + p[6];
+    if (up <= 1e-6) return 0;
+    y = ((y - hh) * hh) / up + hh;
+    double v = ((y - hh) * (y - hh)) / (hh * hh);
+    double l = v * p[10] - p[10];
+    double r = v * p[11] - p[11] + w;
+    if (r - l <= 1e-6) return 0;
+    x = ((x - l) / (r - l)) * w;
+    double u = ((x - hw) * (x - hw)) / (hw * hw);
+    double tt = u * p[8] - p[8];
+    double bb = u * p[9] - p[9] + h;
+    if (bb - tt <= 1e-6) return 0;
+    *sx = x;
+    *sy = ((y - tt) / (bb - tt)) * h;
+    return 1;
+}
+
 /* Precompute source-coordinate maps for the table-based warps (Deform and Radial Pixelate).
  * Values are 16-bit PGM pixels, as ffmpeg's remap wants; pixels whose source does not exist
  * (Deform) are marked with 65535 and filled black. Pinch/Punch, Spherize, Swirl, Wave and
@@ -2424,10 +2521,10 @@ static void fx_label(char *b, size_t n, int lbl, int idx, const char *suf)
 static int fx_warp_maps(const char *dir, int w, int h, const Fx *f, char *xp, char *yp, char *ap, size_t n)
 {
     uint64_t hash = fx_hash(f, 1);
-    snprintf(xp, n, "%s/warp2_%dx%d_%016llx_x.pgm", dir, w, h, (unsigned long long)hash);
-    snprintf(yp, n, "%s/warp2_%dx%d_%016llx_y.pgm", dir, w, h, (unsigned long long)hash);
+    snprintf(xp, n, "%s/warp3_%dx%d_%016llx_x.pgm", dir, w, h, (unsigned long long)hash);
+    snprintf(yp, n, "%s/warp3_%dx%d_%016llx_y.pgm", dir, w, h, (unsigned long long)hash);
     ap[0] = 0;
-    if (f->type == FXE_DEFORM) snprintf(ap, n, "%s/warp2_%dx%d_%016llx_a.pgm", dir, w, h, (unsigned long long)hash);
+    if (f->type == FXE_DEFORM) snprintf(ap, n, "%s/warp3_%dx%d_%016llx_a.pgm", dir, w, h, (unsigned long long)hash);
     if (access(xp, R_OK) == 0 && access(yp, R_OK) == 0 && (!ap[0] || access(ap, R_OK) == 0)) return 1;
     FILE *fx = fopen(xp, "wb"), *fy = fopen(yp, "wb"), *fa = ap[0] ? fopen(ap, "wb") : NULL;
     if (!fx || !fy || (ap[0] && !fa)) {
@@ -2440,6 +2537,32 @@ static int fx_warp_maps(const char *dir, int w, int h, const Fx *f, char *xp, ch
     fprintf(fx, "P5\n%d %d\n65535\n", w, h);
     fprintf(fy, "P5\n%d %d\n65535\n", w, h);
     if (fa) fprintf(fa, "P5\n%d %d\n255\n", w, h);
+    double dp[14] = {0};
+    if (f->type == FXE_DEFORM) {
+        double a = f->p[0], hw = w / 2.0, hh = h / 2.0;
+        double shH = f->p[4], shV = f->p[5], sT = f->p[6], sB = f->p[7];
+        double sL = f->p[8], sR = f->p[9], cT = f->p[10], cB = f->p[11];
+        double cL = f->p[12], cR = f->p[13];
+        dp[0] = a;
+        dp[1] = shH == 0 && shV == 0 && cT == 0 && cB == 0 && cL == 0 && cR == 0 && sT == sB && sL == sR ? 1 : 0;
+        dp[2] = h > 1 ? (w * shH * a) / (h - 1) : 0;
+        dp[3] = w > 1 ? (h * shV * a) / (w - 1) : 0;
+        dp[4] = (1 - a * sT) * hw; dp[5] = (1 - a * sB) * hw;
+        dp[6] = (1 - a * sL) * hh; dp[7] = (1 - a * sR) * hh;
+        dp[8] = a * cT * hh; dp[9] = a * cB * hh;
+        dp[10] = -a * cL * hw; dp[11] = -a * cR * hw;
+        if (f->p[1] != 0) {
+            double my = (h - dp[9] + dp[8]) * 0.5 - dp[8];
+            double b = ((my - hh) * (my - hh)) / (hh * hh);
+            double l = b * dp[10] - dp[10];
+            double mx = (b * dp[11] - dp[11] + w - l) * 0.5 + l;
+            my = ((mx * ((dp[7] - dp[6]) / w) + dp[6]) * (my - hh)) / hh + hh;
+            mx = ((my * ((dp[5] - dp[4]) / h) + dp[4]) * (mx - hw)) / hw + hw;
+            mx += my * dp[2];
+            my += mx * dp[3];
+            dp[12] = hw - mx; dp[13] = hh - my;
+        }
+    }
     for (int y = 0; y < h; y++)
         for (int x = 0; x < w; x++) {
             double u = (x + 0.5) / w, v = (y + 0.5) / h, su = u, sv = v, valid = 1;
@@ -2469,49 +2592,9 @@ static int fx_warp_maps(const char *dir, int w, int h, const Fx *f, char *xp, ch
                     sv = (cyp + rq * sin(tq)) / h;
                 }
             } else if (f->type == FXE_DEFORM) {
-                /* VegPlayer's Deform shader: a Coons patch, each source found by six Newton steps */
-                double A = f->p[0], fl = f->p[1] != 0 ? 1 : 0;
-                double kT = 1 - A * f->p[6], kB = 1 - A * f->p[7], kL = 1 - A * f->p[8], kR = 1 - A * f->p[9];
-                double exL = -0.5 * A * f->p[12] * fl, exR = -0.5 * A * f->p[13] * fl;
-                double eyT = 0.5 * A * f->p[10] * fl, eyB = 0.5 * A * f->p[11] * fl;
-                double c0x = 0.5 - 0.5 * kT + exL, c0y = 0.5 - 0.5 * kL + eyT;
-                double c1x = 0.5 + 0.5 * kT + exR, c1y = 0.5 - 0.5 * kR + eyT;
-                double c2x = 0.5 - 0.5 * kB + exL, c2y = 0.5 + 0.5 * kL + eyB;
-                double c3x = 0.5 + 0.5 * kB + exR, c3y = 0.5 + 0.5 * kR + eyB;
-                /* The edge bulges are packed into uFx2 as (-A/2 q10, -A/2 q11, A/2 q12, A/2 q13)
-                 * by VegPlayer's fx_params(); the Newton solve below is its Deform shader. */
-                double u20 = -0.5 * A * f->p[10], u21 = -0.5 * A * f->p[11];
-                double u22 = 0.5 * A * f->p[12], u23 = 0.5 * A * f->p[13];
-                double shx = A * f->p[4], shy = A * f->p[5];
-                double pu = u, pv = v, Px = u, Py = v;
-                for (int it = 0; it < 6; it++) {
-                    double t0x = c0x + (c1x - c0x) * pu, t0y = c0y + (c1y - c0y) * pu;
-                    double b0x = c2x + (c3x - c2x) * pu, b0y = c2y + (c3y - c2y) * pu;
-                    double qx = t0x + (b0x - t0x) * pv, qy = t0y + (b0y - t0y) * pv;
-                    double dux = (c1x - c0x) + ((c3x - c2x) - (c1x - c0x)) * pv;
-                    double duy = (c1y - c0y) + ((c3y - c2y) - (c1y - c0y)) * pv;
-                    double dvx = b0x - t0x, dvy = b0y - t0y;
-                    double bu = 4 * pu * (1 - pu), bv = 4 * pv * (1 - pv);
-                    double kv = u20 + (u21 - u20) * pv;
-                    double ku = u22 + (u23 - u22) * pu;
-                    qx += ku * bv; qy += kv * bu;
-                    dux += (u23 - u22) * bv; duy += kv * (4 - 8 * pu);
-                    dvx += ku * (4 - 8 * pv); dvy += (u21 - u20) * bu;
-                    Px = qx + shx * (qy - 0.5);
-                    Py = qy + shy * (qx - 0.5);
-                    double j00 = dux + shx * duy, j01 = dvx + shx * dvy;
-                    double j10 = duy + shy * dux, j11 = dvy + shy * dvx;
-                    double det = j00 * j11 - j01 * j10;
-                    if (fabs(det) < 1e-6) det = det < 0 ? -1e-6 : 1e-6;
-                    if (it < 5) {
-                        double rx = u - Px, ry = v - Py;
-                        double nu = pu + fx_clamp((j11 * rx - j01 * ry) / det, -0.5, 0.5);
-                        double nv = pv + fx_clamp((-j10 * rx + j00 * ry) / det, -0.5, 0.5);
-                        pu = nu; pv = nv;
-                    }
-                }
-                if (fabs(Px - u) > 0.002 || fabs(Py - v) > 0.002 || pu < 0 || pu > 1 || pv < 0 || pv > 1) valid = 0;
-                su = pu; sv = pv;
+                double sx = 0, sy = 0;
+                if (!fx_deform_back(dp, w, h, (double)x, (double)y, &sx, &sy)) valid = 0;
+                else { su = (sx + 0.5) / w; sv = (sy + 0.5) / h; }
             }
             long ix, iy;
             if (valid && su >= -1e-9 && su <= 1 + 1e-9 && sv >= -1e-9 && sv <= 1 + 1e-9) {
@@ -2550,12 +2633,66 @@ static void fx_tap_expr(Str *e, const char *fn, double dx, double dy, int radial
 
 /* Cookie Cutter masks (8-bit PGM): inside, outside and border-ring coverage. Doing the shape
  * maths here (instead of a huge geq expression) makes the filter fast and exact. */
+/* Cookie Cutter's signed distance (SandBox/VEGAS measured shapes) and its
+ * two anti-aliased coverages: the whole shape and its inner core after Border. */
+static double cookie_box(double x, double y, double a, double b)
+{
+    double px = fabs(x) - a, py = fabs(y) - b;
+    return -(hypot(fmax(px, 0), fmax(py, 0)) + fmin(fmax(px, py), 0));
+}
+
+static double cookie_inside(int shape, int turns, double x0, double y0,
+                            double size, double w, double h)
+{
+    double x = x0, y = y0;
+    if (turns == 1) { x = -y0; y = x0; }
+    else if (turns == 2) { x = -x0; y = -y0; }
+    else if (turns == 3) { x = y0; y = -x0; }
+    double r = size * hypot(w, h);
+    double sq = r * sqrt(M_PI) / 2.0;
+    if (shape == 0) return r - hypot(x, y);
+    if (shape == 1 || shape == 2) {
+        double a = shape == 1 ? (size * w * w) / h : size * w;
+        double b = shape == 1 ? size * w : (size * w * w) / h;
+        if (a < 1e-9) a = 1e-9;
+        if (b < 1e-9) b = 1e-9;
+        return (1 - hypot(x / a, y / b)) * fmin(a, b);
+    }
+    if (shape == 3) return cookie_box(x, y, size * w, size * h);
+    if (shape == 4) return (sq * sqrt(2.0) - fabs(x) - fabs(y)) / sqrt(2.0);
+    if (shape == 5) return cookie_box(x, y, sq, sq);
+    /* Triangle (shape 6) and arrowhead (shape 7) as polygons. */
+    static const double tri[3][2] = {{0, 2}, {-1.7320508075688772, -1}, {1.7320508075688772, -1}};
+    static const double arrow[4][2] = {{0, 2}, {-1.7320508075688772, -1}, {0, -0.25}, {1.7320508075688772, -1}};
+    int n = shape == 7 ? 4 : 3;
+    const double (*cv)[2] = shape == 7 ? arrow : tri;
+    double vx[4], vy[4];
+    for (int i = 0; i < n; i++) { vx[i] = cv[i][0] * r; vy[i] = cv[i][1] * r; }
+    double d = 1e300;
+    int inside = 0;
+    for (int i = 0, j = n - 1; i < n; j = i++) {
+        double ex = vx[j] - vx[i], ey = vy[j] - vy[i];
+        double wx = x - vx[i], wy = y - vy[i];
+        double den = ex * ex + ey * ey;
+        if (den < 1e-12) den = 1e-12;
+        double t = fx_clamp((wx * ex + wy * ey) / den, 0, 1);
+        double qx = wx - ex * t, qy = wy - ey * t;
+        double dd = qx * qx + qy * qy;
+        if (dd < d) d = dd;
+        int s0 = y >= vy[i], s1 = y < vy[j], s2 = ex * wy > ey * wx;
+        if ((s0 && s1 && s2) || (!s0 && !s1 && !s2)) inside = !inside;
+    }
+    d = sqrt(d);
+    return inside ? d : -d;
+}
+
+/* Cookie Cutter masks (8-bit PGM): core (inside border), whole shape, and border ring. */
 static int fx_cookie_masks(const char *dir, int w, int h, const Fx *e, char *ip, char *op, char *rp, size_t n)
 {
     uint64_t hash = fx_hash(e, 1);
-    snprintf(ip, n, "%s/cookie_%dx%d_%016llx_i.pgm", dir, w, h, (unsigned long long)hash);
-    snprintf(op, n, "%s/cookie_%dx%d_%016llx_o.pgm", dir, w, h, (unsigned long long)hash);
-    snprintf(rp, n, "%s/cookie_%dx%d_%016llx_r.pgm", dir, w, h, (unsigned long long)hash);
+    snprintf(ip, n, "%s/cookie2_%dx%d_%016llx_i.pgm", dir, w, h, (unsigned long long)hash);
+    snprintf(op, n, "%s/cookie2_%dx%d_%016llx_o.pgm", dir, w, h, (unsigned long long)hash);
+    snprintf(rp, n, "%s/cookie2_%dx%d_%016llx_r.pgm", dir, w, h, (unsigned long long)hash);
     if (access(ip, R_OK) == 0 && access(op, R_OK) == 0 && access(rp, R_OK) == 0) return 1;
     FILE *fi = fopen(ip, "wb"), *fo = fopen(op, "wb"), *fr = fopen(rp, "wb");
     if (!fi || !fo || !fr) {
@@ -2568,36 +2705,31 @@ static int fx_cookie_masks(const char *dir, int w, int h, const Fx *e, char *ip,
     fprintf(fi, "P5\n%d %d\n255\n", w, h);
     fprintf(fo, "P5\n%d %d\n255\n", w, h);
     fprintf(fr, "P5\n%d %d\n255\n", w, h);
-    int shape = e->ip[0];
-    double rep = fmax(e->p[3], e->p[4]), half = w * 0.5 / rep;
-    double R = shape == 3 ? e->p[0] : e->p[0] * hypot((double)w, (double)h) / rep;
-    double border = e->p[2] * half;
-    double sigma = 0.1465 * e->p[1] * half;
-    if (sigma < 0.4) sigma = 0.4;
-    double k = 1.702 / sigma, cx = e->p[5], cy = 1.0 - e->p[6];   /* OFX y points up */
-    double rx = e->p[3], ry = e->p[4], csx = w / rx, csy = h / ry;
+    int kind = e->ip[0];
+    int shape = kind, turns = 0;
+    if (kind >= 10) { shape = 7; turns = kind - 10; }
+    else if (kind >= 6) { shape = 6; turns = kind - 6; }
+    int rx = (int)lround(e->p[3]), ry = (int)lround(e->p[4]);
+    if (rx < 1) rx = 1; if (rx > 20) rx = 20;
+    if (ry < 1) ry = 1; if (ry > 20) ry = 20;
+    double cw = (double)w / rx, ch = (double)h / ry;
+    double size = fmax(0, e->p[0]), feather = fmax(0, e->p[1]), border = fmax(0, e->p[2]);
+    double cx = e->p[5], cy = 1.0 - e->p[6];   /* OFX center is bottom-up */
+    double soft = fmax(feather * cw / 3.0, 1.0) / 2.0;
     for (int y = 0; y < h; y++)
         for (int x = 0; x < w; x++) {
-            double lx = ((x + 0.5) / w - (cx - 0.5)) * rx;
-            double ly = ((y + 0.5) / h - (cy - 0.5)) * ry;
-            double cellx = fx_clamp(floor(lx), 0, rx - 1), celly = fx_clamp(floor(ly), 0, ry - 1);
-            double dx = (lx - cellx - 0.5) * csx, dy = (ly - celly - 0.5) * csy;
-            double ax = fabs(dx), ay = fabs(dy), dist;
-            switch (shape) {
-            case 1: dist = (hypot(dx / 1.511, dy / 1.084) - R) * 1.084; break;
-            case 2: dist = (hypot(dx / 1.084, dy / 1.511) - R) * 1.084; break;
-            case 3: dist = (fmax(ax / csx, ay / csy) - R) * fmin(csx, csy); break;
-            case 4: dist = (ax + ay - R * 1.3445) * 0.70710678; break;
-            case 5: dist = fmax(ax, ay) - R * 0.8862; break;
-            case 6: dist = fmax(dy, fmax(0.8660254 * dx - 0.5 * dy, -0.8660254 * dx - 0.5 * dy)) - R * 1.02715; break;
-            default: dist = hypot(dx, dy) - R; break;
-            }
-            double inner = 1.0 / (1.0 + exp(fx_clamp((dist + border) * k, -60, 60)));
-            double outer = 1.0 / (1.0 + exp(fx_clamp(dist * k, -60, 60)));
-            double ring = fx_clamp(outer - inner, 0, 1);
-            fputc((int)lround(fx_clamp(inner, 0, 1) * 255), fi);
-            fputc((int)lround(fx_clamp(outer, 0, 1) * 255), fo);
-            fputc((int)lround(ring * 255), fr);
+            double u = fmod(((x + 0.5) / w) * rx, 1.0);
+            double v = fmod(((y + 0.5) / h) * ry, 1.0);
+            if (u < 0) u += 1;
+            if (v < 0) v += 1;
+            double d = cookie_inside(shape, turns, (u - cx) * cw, (cy - v) * ch, size, cw, ch);
+            double sh = fx_smoothstep(-soft, soft, d);
+            double core = fx_smoothstep(-soft, soft, d - border * cw / 2.0);
+            double ring = sh - core;
+            if (ring < 0) ring = 0;
+            fputc((int)lround(fx_clamp(core, 0, 1) * 255), fi);
+            fputc((int)lround(fx_clamp(sh, 0, 1) * 255), fo);
+            fputc((int)lround(fx_clamp(ring, 0, 1) * 255), fr);
         }
     fclose(fi); fclose(fo); fclose(fr);
     return 1;
@@ -2716,52 +2848,65 @@ static void grad_chan_expr(Str *b, int n, const double *v, const char *tc)
     sfree(&x);
 }
 
-/* Exact ffmpeg geq forms requested for the Vegas/Sapphire/NewBlue warps.
- * They are slower than the precomputed remap tables but keep the original
- * subpixel sampling and the plug-ins' coordinate conventions. */
-static void fx_geq_pinch(Str *f, const Fx *e)
+/* VEGAS's measured geometry for Swirl, Pinch/Punch and Spherize (the
+ * 0.2.6 warp pass in SandBox, itself measured on VEGAS renders), plus the
+ * Wave displacement.  geq keeps the subpixel sampling of the original. */
+static void fx_geq_pinch(Str *f, const Fx *e, int w, int h)
 {
-    double S = e->p[0], cx = e->p[1], cy = e->p[2];
-    /* VEGAS scale 1.0 reaches the frame edge; the geq formula's x-scale is in
-     * half-frame units, so 1.0 -> 0.5 and 0.5 -> 0.25. */
-    double sx = 0.5 * fmax(fabs(e->p[3]), 1e-6), sy = 0.5 * fmax(fabs(e->p[4]), 1e-6);
-    sa(f, ",format=yuva444p16le,geq='p("
-          "W*%.9g+(X-W*%.9g)*(1-(%.9g/4*PI)*pow(1-pow(min(hypot((X-W*%.9g)/(W*%.9g),(Y-H*%.9g)/(H*%.9g)),1),2),2)),"
-          "H*%.9g+(Y-H*%.9g)*(1-(%.9g/4*PI)*pow(1-pow(min(hypot((X-W*%.9g)/(W*%.9g),(Y-H*%.9g)/(H*%.9g)),1),2),2))"
-          ")':a='alpha(X,Y)',format=yuva420p",
-       cx, cx, S, cx, sx, cy, sy, cy, cy, S, cx, sx, cy, sy);
+    double a = fx_clamp(e->p[0], -1, 1);
+    double sx = fx_clamp(e->p[3], 0, 1), sy = fx_clamp(e->p[4], 0, 1);
+    double cix = trunc(e->p[1] * w), ciy = trunc(e->p[2] * h);
+    double rx = (sx + 1e-4) * w / 2, ry = (sy + 1e-4) * h / 2;
+    Str r = {0};
+    sa(&r, "hypot((X-%.9g)/%.9g,(Y-%.9g)/%.9g)", cix, rx, ciy, ry);
+    /* VEGAS Pinch/Punch (0.2.6): the same cos(pi r) falloff as Spherize,
+     * with a narrower 0.4 reach. Positive punches, negative pinches. */
+    sa(f, ",format=yuva444p16le,geq='if(lt(%s,1),"
+          "p(%.9g+(X-%.9g)*(1-(cos(PI*%s)+1)*%.9g*0.4),"
+          "%.9g+(Y-%.9g)*(1-(cos(PI*%s)+1)*%.9g*0.4)),"
+          "p(X,Y))':a='alpha(X,Y)',format=yuva420p",
+       r.s, cix, cix, r.s, a, ciy, ciy, r.s, a);
+    sfree(&r);
 }
 
 static void fx_geq_spherize(Str *f, const Fx *e, int w, int h)
 {
-    double S = e->p[0], cx = e->p[1], cy = e->p[2];
-    /* VEGAS Scaling 1.0 = frame edge; the geq scale is in half-frame units. */
-    double sx = 0.5 * fmax(fabs(e->p[3]), 1e-6), sy = 0.5 * fmax(fabs(e->p[4]), 1e-6);
-    sa(f, ",format=yuva444p16le,scale=%d:%d,geq='if(lte(hypot((X-W*%.9g)/%.9g,(Y-H*%.9g)/%.9g),min(W,H)),p("
-          "W*%.9g+(X-W*%.9g)*max(1-%.9g*(1-(hypot((X-W*%.9g)/%.9g,(Y-H*%.9g)/%.9g)/min(W,H))),0),"
-          "H*%.9g+(Y-H*%.9g)*max(1-%.9g*(1-(hypot((X-W*%.9g)/%.9g,(Y-H*%.9g)/%.9g)/min(W,H))),0)),p(X,Y))'"
-          ":a='alpha(X,Y)',scale=%d:%d,setsar=1:1,format=yuva420p",
-       h, h, cx, sx, cy, sy, cx, cx, S, cx, sx, cy, sy,
-       cy, cy, S, cx, sx, cy, sy, w, h);
+    double a = fx_clamp(e->p[0], -1, 1);
+    double sx = fx_clamp(e->p[3], 0, 1), sy = fx_clamp(e->p[4], 0, 1);
+    double cix = trunc(e->p[1] * w), ciy = trunc(e->p[2] * h);
+    double rx = (sx + 1e-4) * w / 2, ry = (sy + 1e-4) * h / 2;
+    Str r = {0};
+    sa(&r, "hypot((X-%.9g)/%.9g,(Y-%.9g)/%.9g)", cix, rx, ciy, ry);
+    /* VEGAS Spherize (0.2.6): cos(pi r / 2) falloff, reach 0.8. */
+    sa(f, ",format=yuva444p16le,geq='if(lt(%s,1),"
+          "p(%.9g+(X-%.9g)*(1-cos(%s*PI*0.5)*%.9g*0.8),"
+          "%.9g+(Y-%.9g)*(1-cos(%s*PI*0.5)*%.9g*0.8)),"
+          "p(X,Y))':a='alpha(X,Y)',format=yuva420p",
+       r.s, cix, cix, r.s, a, ciy, ciy, r.s, a);
+    sfree(&r);
 }
 
 static void fx_geq_swirl(Str *f, const Fx *e, int w, int h)
 {
-    double S = e->p[0], cx = 0.5 + 0.5 * e->p[1], cy = 0.5 - 0.5 * e->p[2];
-    /* VEGAS Scaling 1.0 = frame edge; the geq scale is in half-frame units. */
-    double sx = 0.5 * fmax(fabs(e->p[3]), 0.001), sy = 0.5 * fmax(fabs(e->p[4]), 0.001);
+    double a = fx_clamp(e->p[0], -1, 1);
+    double sx = fx_clamp(e->p[3], 0, 1), sy = fx_clamp(e->p[4], 0, 1);
+    /* Legacy VEGAS center is the distance from the frame's middle, down positive. */
+    double cx = 0.5 + e->p[1], cy = 0.5 + e->p[2];
+    double cix = trunc(cx * w), ciy = trunc(cy * h);
+    double rx = (sx + 1e-4) * w / 2, ry = (sy + 1e-4) * h / 2;
     int pw = e->p[5] != 0 ? 1 : 2;
-    Str r = {0}, ang = {0}, fade = {0};
-    sa(&r, "hypot((X-W*%.9g)/%.9g,(Y-H*%.9g)/%.9g)", cx, sx, cy, sy);
-    sa(&ang, "atan2((Y-H*%.9g)*%.9g,(X-W*%.9g)*%.9g)", cy, sx, cx, sy);
-    sa(&fade, "if(lt(%s,min(W,H)),1-(%s)/min(W,H),0)", r.s, r.s);
-    sa(f, ",format=yuva444p16le,scale=%d:%d,geq='p("
-          "W*%.9g+(%s)*cos((%s)+(%.9g*PI^2*(-255/180))*pow(%s,%d))*%.9g,"
-          "H*%.9g+(%s)*sin((%s)+(%.9g*PI^2*(-255/180))*pow(%s,%d))*%.9g"
-          ")':a='alpha(X,Y)',scale=%d:%d,setsar=1:1,format=yuva420p",
-       h, h, cx, r.s, ang.s, S, fade.s, pw, sx,
-       cy, r.s, ang.s, S, fade.s, pw, sy, w, h);
-    sfree(&r); sfree(&ang); sfree(&fade);
+    Str dx = {0}, dy = {0}, r = {0}, t = {0};
+    sa(&dx, "(X-%.9g)/%.9g", cix, rx);
+    sa(&dy, "(Y-%.9g)/%.9g", ciy, ry);
+    sa(&r, "hypot(%s,%s)", dx.s, dy.s);
+    sa(&t, "15*%.9g*pow(1-%s,%d)", a, r.s, pw);
+    sa(f, ",format=yuva444p16le,geq='if(lt(%s,1)*gt(%s,1e-9),"
+          "p(%.9g+(cos(%s)*%s+sin(%s)*%s)*%.9g,"
+          "%.9g+(cos(%s)*%s-sin(%s)*%s)*%.9g),"
+          "p(X,Y))':a='alpha(X,Y)',format=yuva420p",
+       r.s, r.s, cix, t.s, dx.s, t.s, dy.s, rx,
+       ciy, t.s, dy.s, t.s, dx.s, ry);
+    sfree(&dx); sfree(&dy); sfree(&r); sfree(&t);
 }
 
 static void fx_geq_wave(Str *f, const Fx *e, int w, int h, double tofs)
@@ -2771,16 +2916,20 @@ static void fx_geq_wave(Str *f, const Fx *e, int w, int h, double tofs)
     int separate = e->p[8] != 0, noclip = e->p[9] != 0;
     Str he = {0}, ve = {0};
     if (noclip) sa(f, ",drawbox=t=1");
-    sa(f, ",format=yuva444p16le,scale=640:640");
-    sa(&he, "sin(5*%.9g*(T+%.9g)+%.9g+(Y/H)*(PI*%.9g))*(-600*%.9g)", hs, tofs, hp, hf, ha);
-    sa(&ve, "sin(5*%.9g*(T+%.9g)+%.9g+(X/W)*(PI*%.9g))*(-600*%.9g)", vs, tofs, vp, vf, va);
+    sa(f, ",format=yuva444p16le");
+    /* VEGAS Wave's measured packing: pi (3.141) per half-wave, amplitude as
+     * a share of the frame (width for vertical waves, height for horizontal). */
+    sa(&he, "sin(Y*(3.141*%.9g/%.9g)+(5*%.9g*(T+%.9g)+%.9g))*(%.9g*%.9g)",
+       hf, (double)h, hs, tofs, hp, (double)w, ha);
+    sa(&ve, "sin(X*(3.141*%.9g/%.9g)+(5*%.9g*(T+%.9g)+%.9g))*(%.9g*%.9g)",
+       vf, (double)w, vs, tofs, vp, (double)h, va);
     if (separate) {
-        sa(f, ",geq='p(X-(%s),Y)':a='alpha(X,Y)'", he.s);
-        sa(f, ",geq='p(X,Y-(%s))':a='alpha(X,Y)'", ve.s);
+        sa(f, ",geq='p(X+(%s),Y)':a='alpha(X,Y)'", he.s);
+        sa(f, ",geq='p(X,Y+(%s))':a='alpha(X,Y)'", ve.s);
     } else {
-        sa(f, ",geq='p(X-(%s),Y-(%s))':a='alpha(X,Y)'", he.s, ve.s);
+        sa(f, ",geq='p(X+(%s),Y+(%s))':a='alpha(X,Y)'", he.s, ve.s);
     }
-    sa(f, ",scale=%d:%d,setsar=1:1,format=yuva420p", w, h);
+    sa(f, ",format=yuva420p");
     sfree(&he); sfree(&ve);
 }
 
@@ -2796,6 +2945,926 @@ static void fx_geq_ripple(Str *f, const Fx *e, double tofs)
           "H*%.9g+(%s)*sin(atan2(Y-H*%.9g,X-W*%.9g)))':a='alpha(X,Y)',format=yuva420p",
        cx, a.s, cy, cx, cy, a.s, cy, cx);
     sfree(&r); sfree(&a);
+}
+
+typedef struct { int shape; double power, big, t, r, g, b; } LensElem;
+static const LensElem LENS_35MM[] = {
+    { 4, 2, 0.2, 0, 1, 1, 1 },
+    { 5, 2, 0.3, 0, 0.67, 0.69, 0.93 },
+    { 2, 1.2, 0.14, 0, 0.16, 0.18, 0.55 },
+    { 0, 1, 0.05, 0.66, 0.48, 0.2, 0.24 },
+    { 1, 1, 0.075, 0.72, 0.48, 0.2, 0.24 },
+    { 0, 1.2, 0.02, 1.53, 0.44, 0.6, 0.6 },
+    { 4, 1, 0.06, 1.7, 0.42, 0.18, 0.5 },
+    { 1, 1, 0.3, 1.9, 0.28, 0.36, 0.12 },
+    { 2, 0.6, 0.22, 1.91, 0.11, 0.05, 0.13 },
+};
+static const LensElem LENS_105MM[] = {
+    { 1, 1, 0.09, -0.35, 0.46, 0.52, 0.5 },
+    { 1, 1, 0.022, -0.95, 0.2, 0.52, 0.34 },
+    { 1, 1, 0.012, -0.97, 0.2, 0.52, 0.34 },
+    { 4, 0.8, 0.01, -1.01, 0.86, 0.92, 0.44 },
+    { 4, 1.6, 0.24, 0, 1, 1, 1 },
+    { 5, 2, 0.36, 0, 0.87, 0.74, 0.7 },
+    { 2, 1.2, 0.12, 0, 0.32, 0.27, 0.27 },
+    { 1, 0.6, 0.07, 0.29, 0.43, 0.48, 0.54 },
+    { 4, 1.6, 0.03, 0.66, 0.74, 0.69, 0.47 },
+    { 0, 1.4, 0.01, 0.92, 0.4, 0.54, 0.56 },
+    { 1, 0.8, 0.06, 1.46, 0.12, 0.16, 0.2 },
+    { 0, 1.2, 0.21, 1.46, 0.12, 0.16, 0.2 },
+    { 1, 1.2, 0.3, 1.46, 0.09, 0.12, 0.15 },
+    { 0, 1.4, 0.08, 1.59, 0.18, 0.24, 0.3 },
+    { 1, 1, 0.04, 2.13, 0.22, 0.43, 0.51 },
+    { 0, 1, 0.03, 2.17, 0.7, 0.78, 0.82 },
+    { 1, 1, 0.09, 2.19, 0.06, 0.1, 0.12 },
+    { 1, 1, 0.02, 2.33, 0.66, 0.34, 0.16 },
+    { 0, 1, 0.02, 2.36, 0.66, 0.34, 0.16 },
+    { 1, 1, 0.02, 2.4, 0.66, 0.34, 0.16 },
+    { 1, 1.2, 0.15, 2.84, 0.04, 0.1, 0.06 },
+    { 1, 1.2, 0.12, 2.86, 0.04, 0.1, 0.06 },
+    { 0, 1.2, 0.1, 2.99, 0.04, 0.1, 0.06 },
+};
+static const LensElem LENS_70_300MM[] = {
+    { 1, 1, 0.1, -0.29, 0.19, 0.24, 0.34 },
+    { 4, 1.6, 0.16, 0, 1, 1, 1 },
+    { 5, 2, 0.3, 0, 0.67, 0.69, 0.93 },
+    { 2, 1.2, 0.14, 0, 0.16, 0.18, 0.55 },
+    { 0, 1.2, 0.06, 0.48, 0.39, 0.3, 0.3 },
+    { 1, 1, 0.14, 0.56, 0.26, 0.2, 0.2 },
+    { 1, 1, 0.07, 0.59, 0.26, 0.2, 0.2 },
+    { 0, 1.2, 0.05, 0.8, 0.14, 0.26, 0.48 },
+    { 4, 1.2, 0.03, 1.26, 0.46, 0.6, 0.37 },
+    { 1, 1, 0.08, 1.41, 0.01, 0.14, 0.26 },
+    { 0, 1.2, 0.04, 1.48, 0.01, 0.14, 0.26 },
+    { 1, 1, 0.14, 1.48, 0.01, 0.14, 0.26 },
+    { 0, 1, 0.07, 1.65, 0.18, 0.24, 0.08 },
+    { 4, 1.2, 0.04, 1.67, 0.41, 0.16, 0.05 },
+    { 1, 1, 0.2, 2, 0.01, 0.2, 0.24 },
+    { 1, 1.2, 0.39, 2.34, 0.08, 0.12, 0.1 },
+};
+static const LensElem LENS_STANDARD[] = {
+    { 1, 1, 0.08, -0.4, 0, 0.15, 0.35 },
+    { 1, 1, 0.1, -0.2, 0, 0.15, 0.35 },
+    { 0, 1, 0.1, 0, 0.5, 0.5, 0.5 },
+    { 4, 1, 0.3, 0, 1, 1, 1 },
+    { 5, 1, 0.4, 0.2, 1, 1, 1 },
+    { 1, 1, 0.2, 0.3, 0, 0.15, 0.35 },
+    { 1, 1, 0.09, 0.7, 0, 0.35, 0.15 },
+    { 1, 1, 0.05, 1.05, 0, 0.15, 0.35 },
+    { 1, 1, 0.07, 1.24, 0, 0.15, 0.35 },
+    { 2, 1, 0.13, 1.26, 0, 0.15, 0.35 },
+    { 1, 1, 0.07, 1.34, 0.29, 0.2167, 0.1067 },
+    { 1, 1, 0.18, 1.55, 0.29, 0.2167, 0.1067 },
+    { 3, 1, 0.14, 1.9, 0, 0.17, 0.07 },
+    { 1, 1, 0.07, 2.25, 0.29, 0.2167, 0.1067 },
+};
+static const LensElem LENS_SUNBURST[] = {
+    { 0, 1, 0.1, 0, 0.5, 0.5, 0.5 },
+    { 4, 1, 0.3, 0, 1, 1, 1 },
+    { 5, 1, 0.8, 0.2, 1, 1, 1 },
+    { 1, 1, 0.08, 0.38, 0.4, 0.45, 0.45 },
+    { 1, 1, 0.02, 0.8, 0.4, 0.45, 0.45 },
+    { 1, 1, 0.16, 1.2, 0.4, 0.45, 0.45 },
+    { 1, 0.8, 0.1, 1.6, 0.4, 0.45, 0.45 },
+    { 1, 1, 0.24, 2, 0.4, 0.45, 0.45 },
+};
+static const LensElem *const LENSES[] = { LENS_35MM, LENS_105MM, LENS_70_300MM, LENS_STANDARD, LENS_SUNBURST };
+static const int LENS_N[] = { 9, 23, 16, 14, 8 };
+
+static uint32_t fx_hash32(uint32_t x, uint32_t y, uint32_t seed)
+{
+    uint32_t h = (x * 0x8da6b343u) ^ (y * 0xd8163841u) ^ (seed * 0xcb1ab31fu);
+    h ^= h >> 16;
+    h *= 0x7feb352du;
+    h ^= h >> 15;
+    h *= 0x846ca68bu;
+    h ^= h >> 16;
+    return h;
+}
+
+
+/* ---- TV Simulator (SandBox 0.2.6 measured passes) ----------------------
+ * The noisy parts (tears and static) use SandBox's arithmetic; tears are
+ * evaluated once per row on a 1-pixel-wide strip, then spread over the frame
+ * with cheap expressions.  A small straight-line expression builder using
+ * ffmpeg's st()/ld() variables avoids re-writing shared subexpressions. */
+typedef struct { Str *terms; int nterms, capt; unsigned char used[10]; } ExprProg;
+
+static int ep_alloc(ExprProg *p)
+{
+    for (int i = 0; i < 10; i++) if (!p->used[i]) { p->used[i] = 1; return i; }
+    fprintf(stderr, "tved: internal effect expression needs more variables\n");
+    exit(2);
+}
+
+static void ep_free(ExprProg *p, int v)
+{
+    if (v >= 0 && v < 10) p->used[v] = 0;
+}
+
+static void ep_add_term(ExprProg *p, int v, const char *expr)
+{
+    if (p->nterms == p->capt) {
+        p->capt = p->capt ? p->capt * 2 : 32;
+        p->terms = xrealloc(p->terms, sizeof *p->terms * (size_t)p->capt);
+    }
+    Str *t = &p->terms[p->nterms++];
+    memset(t, 0, sizeof *t);
+    sa(t, "(st(%d,%s)*0)", v, expr);
+}
+
+static int ep_assign(ExprProg *p, const char *fmt, ...)
+{
+    char buf[16384];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof buf, fmt, ap);
+    va_end(ap);
+    int v = ep_alloc(p);
+    ep_add_term(p, v, buf);
+    return v;
+}
+
+static void ep_set(ExprProg *p, int v, const char *fmt, ...)
+{
+    char buf[16384];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof buf, fmt, ap);
+    va_end(ap);
+    ep_add_term(p, v, buf);
+}
+
+static int ep_xor_consume(ExprProg *p, int va, int vb)
+{
+    ep_set(p, va, "bitor(ld(%d),ld(%d))-bitand(ld(%d),ld(%d))", va, vb, va, vb);
+    ep_free(p, vb);
+    return va;
+}
+
+static int ep_xor_const_consume(ExprProg *p, int va, uint32_t c)
+{
+    ep_set(p, va, "bitor(ld(%d),%u)-bitand(ld(%d),%u)", va, c, va, c);
+    return va;
+}
+
+/* Multiply the uint32 in slot va by a constant modulo 2^32, consuming va.
+ * Splits live values at 16 bits so every operation stays below 2^53. */
+static int ep_mul32_consume(ExprProg *p, int va, uint32_t c)
+{
+    uint32_t cl = c & 65535u, ch = c >> 16;
+    int lo = ep_assign(p, "ld(%d)-65536*floor(ld(%d)/65536)", va, va);
+    ep_set(p, va, "floor(ld(%d)/65536)", va);
+    Str pl = {0}, sum = {0}, res = {0};
+    sa(&pl, "(ld(%d)*%u+ld(%d)*%u)", lo, ch, va, cl);
+    sa(&sum, "ld(%d)*%u+((%s)-65536*floor((%s)/65536))*65536", lo, cl, pl.s, pl.s);
+    sa(&res, "(%s)-4294967296*floor((%s)/4294967296)", sum.s, sum.s);
+    ep_set(p, lo, "%s", res.s);
+    sfree(&pl); sfree(&sum); sfree(&res);
+    ep_free(p, va);
+    return lo;
+}
+
+/* hash3(x,y,z) from SandBox effects024, with z a constant.  Consumes the
+ * x and y slots (normalized) and returns the uint32 hash in a slot. */
+static int ep_hash3_consume(ExprProg *p, int vx, int vy, uint32_t z)
+{
+    ep_set(p, vx, "ld(%d)-4294967296*floor(ld(%d)/4294967296)", vx, vx);
+    ep_set(p, vy, "ld(%d)-4294967296*floor(ld(%d)/4294967296)", vy, vy);
+    int ax = ep_mul32_consume(p, vx, 0x8da6b343u);
+    int ay = ep_mul32_consume(p, vy, 0xd8163841u);
+    ax = ep_xor_consume(p, ax, ay);
+    uint32_t zc = (uint32_t)(((uint64_t)z * 0xcb1ab31fu) & 0xffffffffu);
+    ax = ep_xor_const_consume(p, ax, zc);
+    int t = ep_assign(p, "floor(ld(%d)/65536)", ax);
+    ax = ep_xor_consume(p, ax, t);
+    ax = ep_mul32_consume(p, ax, 0x7feb352du);
+    t = ep_assign(p, "floor(ld(%d)/32768)", ax);
+    ax = ep_xor_consume(p, ax, t);
+    ax = ep_mul32_consume(p, ax, 0x846ca68bu);
+    t = ep_assign(p, "floor(ld(%d)/65536)", ax);
+    ax = ep_xor_consume(p, ax, t);
+    return ax;
+}
+
+/* hash3(x,y,z) with all three values in slots (consumes all three). */
+static int ep_hash3_vars(ExprProg *p, int vx, int vy, int vz)
+{
+    ep_set(p, vx, "ld(%d)-4294967296*floor(ld(%d)/4294967296)", vx, vx);
+    ep_set(p, vy, "ld(%d)-4294967296*floor(ld(%d)/4294967296)", vy, vy);
+    ep_set(p, vz, "ld(%d)-4294967296*floor(ld(%d)/4294967296)", vz, vz);
+    int ax = ep_mul32_consume(p, vx, 0x8da6b343u);
+    int ay = ep_mul32_consume(p, vy, 0xd8163841u);
+    int az = ep_mul32_consume(p, vz, 0xcb1ab31fu);
+    int h = ep_xor_consume(p, ax, ay);
+    h = ep_xor_consume(p, h, az);
+    int t = ep_assign(p, "floor(ld(%d)/65536)", h);
+    h = ep_xor_consume(p, h, t);
+    h = ep_mul32_consume(p, h, 0x7feb352du);
+    t = ep_assign(p, "floor(ld(%d)/32768)", h);
+    h = ep_xor_consume(p, h, t);
+    h = ep_mul32_consume(p, h, 0x846ca68bu);
+    t = ep_assign(p, "floor(ld(%d)/65536)", h);
+    h = ep_xor_consume(p, h, t);
+    return h;
+}
+
+static void ep_finish(ExprProg *p, int res, Str *out);
+
+static void film_hash_expr(Str *out, double tofs)
+{
+    ExprProg p;
+    memset(&p, 0, sizeof p);
+    int xv = ep_assign(&p, "X");
+    int yv = ep_assign(&p, "Y");
+    int zv = ep_assign(&p, "floor(30*(T+%.12g)+1e-6)", tofs);
+    int h = ep_hash3_vars(&p, xv, yv, zv);
+    int val = ep_assign(&p, "clip(255*(ld(%d)/4294967296.0),0,255)", h);
+    ep_free(&p, h);
+    ep_finish(&p, val, out);
+    ep_free(&p, val);
+}
+
+/* Classic 2D gradient noise from SandBox effects026.  Consumes its two
+ * input slots and returns the noise value in a slot. */
+static int ep_gradient_noise(ExprProg *p, int vx, int vy)
+{
+    int ix = ep_assign(p, "floor(ld(%d))", vx);
+    int iy = ep_assign(p, "floor(ld(%d))", vy);
+    ep_set(p, vx, "ld(%d)-ld(%d)", vx, ix);
+    ep_set(p, vy, "ld(%d)-ld(%d)", vy, iy);
+    int u = vx, v = vy;
+    int xa = ep_assign(p, "ld(%d)", ix);
+    int ya = ep_assign(p, "ld(%d)", iy);
+    int h = ep_hash3_consume(p, xa, ya, 4567u);
+    ep_set(p, h, "cos(2*PI*(ld(%d)/4294967296))*(ld(%d))+sin(2*PI*(ld(%d)/4294967296))*(ld(%d))", h, u, h, v);
+    int g00 = h;
+    xa = ep_assign(p, "ld(%d)+1", ix);
+    ya = ep_assign(p, "ld(%d)", iy);
+    h = ep_hash3_consume(p, xa, ya, 4567u);
+    ep_set(p, h, "cos(2*PI*(ld(%d)/4294967296))*(ld(%d)-1)+sin(2*PI*(ld(%d)/4294967296))*(ld(%d))", h, u, h, v);
+    int g10 = h;
+    int su = ep_assign(p, "ld(%d)*ld(%d)*(3-2*ld(%d))", u, u, u);
+    ep_set(p, g00, "ld(%d)+(ld(%d)-ld(%d))*ld(%d)", g00, g10, g00, su);
+    ep_free(p, g10);
+    int top = g00;
+    xa = ep_assign(p, "ld(%d)", ix);
+    ya = ep_assign(p, "ld(%d)+1", iy);
+    h = ep_hash3_consume(p, xa, ya, 4567u);
+    ep_set(p, h, "cos(2*PI*(ld(%d)/4294967296))*(ld(%d))+sin(2*PI*(ld(%d)/4294967296))*(ld(%d)-1)", h, u, h, v);
+    int g01 = h;
+    xa = ep_assign(p, "ld(%d)+1", ix);
+    ya = ep_assign(p, "ld(%d)+1", iy);
+    ep_free(p, ix); ep_free(p, iy);
+    h = ep_hash3_consume(p, xa, ya, 4567u);
+    ep_set(p, h, "cos(2*PI*(ld(%d)/4294967296))*(ld(%d)-1)+sin(2*PI*(ld(%d)/4294967296))*(ld(%d)-1)", h, u, h, v);
+    int g11 = h;
+    int sv = ep_assign(p, "ld(%d)*ld(%d)*(3-2*ld(%d))", v, v, v);
+    ep_free(p, u); ep_free(p, v);
+    ep_set(p, g01, "ld(%d)+(ld(%d)-ld(%d))*ld(%d)", g01, g11, g01, su);
+    ep_free(p, g11); ep_free(p, su);
+    ep_set(p, top, "ld(%d)+(ld(%d)-ld(%d))*ld(%d)", top, g01, top, sv);
+    ep_free(p, g01); ep_free(p, sv);
+    return top;
+}
+
+static void ep_combine_terms(Str *out, Str *terms, int lo, int hi)
+{
+    if (hi - lo == 1) { sa(out, "%s", terms[lo].s); return; }
+    int mid = (lo + hi) / 2;
+    sa(out, "(");
+    ep_combine_terms(out, terms, lo, mid);
+    sa(out, "+");
+    ep_combine_terms(out, terms, mid, hi);
+    sa(out, ")");
+}
+
+static void ep_finish(ExprProg *p, int res, Str *out)
+{
+    if (p->nterms == p->capt) {
+        p->capt = p->capt ? p->capt * 2 : 32;
+        p->terms = xrealloc(p->terms, sizeof *p->terms * (size_t)p->capt);
+    }
+    Str *last = &p->terms[p->nterms++];
+    memset(last, 0, sizeof *last);
+    sa(last, "ld(%d)", res);
+    sa(out, "(");
+    ep_combine_terms(out, p->terms, 0, p->nterms);
+    sa(out, ")");
+    for (int i = 0; i < p->nterms; i++) sfree(&p->terms[i]);
+    free(p->terms);
+    p->terms = NULL; p->nterms = p->capt = 0;
+}
+
+static int ep_index_val(ExprProg *p, int idxv, const double *vals, int n)
+{
+    Str t = {0};
+    sa(&t, "%.9g", vals[n - 1]);
+    for (int j = n - 2; j >= 0; j--) {
+        Str u = {0};
+        sa(&u, "if(lt(ld(%d),%d),%.9g,%s)", idxv, j + 1, vals[j], t.s);
+        sfree(&t); t = u;
+    }
+    int v = ep_assign(p, "%s", t.s);
+    sfree(&t);
+    return v;
+}
+
+static int ep_tv_noise(ExprProg *p, int ii, int jj, int beat, int a, int b)
+{
+    int h = ep_assign(p, "sin((ld(%d)+%d)*12.9898+(ld(%d)+%d)*78.233+ld(%d)*37.719)*43758.5453", ii, a, jj, b, beat);
+    ep_set(p, h, "ld(%d)-floor(ld(%d))", h, h);
+    ep_set(p, h, "4*ld(%d)-2", h);
+    return h;
+}
+
+static void tv_tear_expr(Str *out, double p2, double tofs)
+{
+    ExprProg p;
+    memset(&p, 0, sizeof p);
+    int total = ep_assign(&p, "0");
+    for (int k = 0; k < 5; k++) {
+        double mul = (double)(1 << k);
+        int xv = ep_assign(&p, "(Y-1)*%.12g", p2 * mul);
+        int yv = ep_assign(&p, "6*(T+%.12g)*%.12g", tofs, mul);
+        int gn = ep_gradient_noise(&p, xv, yv);
+        double wk = pow(0.5, k);
+        int nt = ep_assign(&p, "ld(%d)+%.12g*ld(%d)", total, wk, gn);
+        ep_free(&p, total); ep_free(&p, gn);
+        total = nt;
+    }
+    int enc = ep_assign(&p, "clip(ld(%d)*4096+32768,0,65535)", total);
+    ep_free(&p, total);
+    ep_finish(&p, enc, out);
+    ep_free(&p, enc);
+}
+
+static void tv_color_channel_expr(Str *out, int ch, int w, int h, double tofs,
+                                  double z, double p4, double p5, double p6, double snow,
+                                  double lines, double scan, double glow, double grill,
+                                  double lineSync)
+{
+    (void)w; (void)grill; (void)lineSync;
+    ExprProg ep;
+    memset(&ep, 0, sizeof ep);
+    const char *fn = ch == 0 ? "r" : ch == 1 ? "g" : "b";
+    int v = ep_assign(&ep, "%s(X,Y)/255", fn);
+    if (p4 > 1e-9) {
+        int snowv = -1;
+        if (snow > 1e-9) {
+            int beat = ep_assign(&ep, "floor(6000*(T+%.12g)+0.5)", tofs);
+            int gx = ep_assign(&ep, "X/%.12g", p5);
+            int gy = ep_assign(&ep, "2*(Y/%.12g)", p6);
+            int ii = ep_assign(&ep, "floor(ld(%d))", gx);
+            int jj = ep_assign(&ep, "floor(ld(%d))", gy);
+            int n00 = ep_tv_noise(&ep, ii, jj, beat, 0, 0);
+            int n10 = ep_tv_noise(&ep, ii, jj, beat, 1, 0);
+            ep_set(&ep, n00, "ld(%d)+(ld(%d)-ld(%d))*(ld(%d)-ld(%d))", n00, n10, n00, gx, ii);
+            ep_free(&ep, n10);
+            int n01 = ep_tv_noise(&ep, ii, jj, beat, 0, 1);
+            int n11 = ep_tv_noise(&ep, ii, jj, beat, 1, 1);
+            ep_set(&ep, n01, "ld(%d)+(ld(%d)-ld(%d))*(ld(%d)-ld(%d))", n01, n11, n01, gx, ii);
+            ep_free(&ep, n11);
+            snowv = ep_assign(&ep, "%.12g*(ld(%d)+(ld(%d)-ld(%d))*(ld(%d)-ld(%d)))",
+                              snow, n00, n01, n00, gy, jj);
+            ep_free(&ep, n00); ep_free(&ep, n01);
+            ep_free(&ep, beat); ep_free(&ep, gx); ep_free(&ep, gy); ep_free(&ep, ii); ep_free(&ep, jj);
+        }
+        int q = ep_assign(&ep, "X/%.12g-4*floor((X/%.12g)/4)", p5, p5);
+        int rr = ep_assign(&ep, "Y/%.12g-floor(Y/%.12g)", p6, p6);
+        int down = ep_assign(&ep, "min(1,5*min(ld(%d),1-ld(%d)))", rr, rr);
+        ep_free(&ep, rr);
+        int tm = ep_assign(&ep, "ld(%d)+%d", q, ch - 1);
+        int gr = ep_assign(&ep, "0.746*ld(%d)*max(0,1-abs((ld(%d)-4*floor(ld(%d)/4))-2))", down, tm, tm);
+        ep_free(&ep, down); ep_free(&ep, tm); ep_free(&ep, q);
+        int g = gr;
+        if (snowv >= 0) {
+            g = ep_assign(&ep, "ld(%d)+ld(%d)", gr, snowv);
+            ep_free(&ep, gr); ep_free(&ep, snowv);
+        }
+        int nv = ep_assign(&ep, "ld(%d)*(1-%.12g)+%.12g*(0.25*ld(%d)+1.9921875*ld(%d)*ld(%d))",
+                           v, p4, p4, g, v, g);
+        ep_free(&ep, v); v = nv;
+        ep_free(&ep, g);
+    }
+    int gain;
+    if (lines > 1e-9) {
+        static const double LINE[10] = {0.8, 1.2, 1.2, 1.2, 1.2, 0.8, 0.5, 0.2, 0.2, 0.5};
+        int xv = ep_assign(&ep, "((Y/(2*%.12g))*10)", p6);
+        int ix = ep_assign(&ep, "floor(ld(%d))", xv);
+        int idx = ep_assign(&ep, "ld(%d)-10*floor(ld(%d)/10)", ix, ix);
+        int idx1 = ep_assign(&ep, "ld(%d)+1-10*floor((ld(%d)+1)/10)", idx, idx);
+        int a0 = ep_index_val(&ep, idx, LINE, 10);
+        int a1 = ep_index_val(&ep, idx1, LINE, 10);
+        int along = ep_assign(&ep, "ld(%d)+(ld(%d)-ld(%d))*(ld(%d)-ld(%d))", a0, a1, a0, xv, ix);
+        gain = ep_assign(&ep, "1-%.12g+%.12g*ld(%d)", lines, lines, along);
+        ep_free(&ep, xv); ep_free(&ep, ix); ep_free(&ep, idx); ep_free(&ep, idx1);
+        ep_free(&ep, a0); ep_free(&ep, a1); ep_free(&ep, along);
+    } else {
+        gain = ep_assign(&ep, "1");
+    }
+    if (scan > 1e-9) {
+        double band = 0.35 * h * z;
+        int p9 = ep_assign(&ep, "((3*%.12g*(T+%.12g))-floor(3*%.12g*(T+%.12g)))*%.12g+%.12g",
+                           scan, tofs, scan, tofs, h * z, (h - z * h) / 2.0 - band / 2.0);
+        int kb = ep_assign(&ep, "((Y-ld(%d))/%.12g)*4", p9, band);
+        int bx = ep_assign(&ep, "if(lt(ld(%d),0),1,if(gt(ld(%d),4),1,"
+                                "if(lt(ld(%d),1),1+(1.7-1)*ld(%d),"
+                                "if(lt(ld(%d),2),1.7+(2.5-1.7)*(ld(%d)-1),"
+                                "if(lt(ld(%d),3),2.5+(1.7-2.5)*(ld(%d)-2),"
+                                "1.7+(1-1.7)*(ld(%d)-3))))))",
+                           kb, kb, kb, kb, kb, kb, kb, kb, kb, kb);
+        int ng = ep_assign(&ep, "ld(%d)*ld(%d)", gain, bx);
+        ep_free(&ep, gain); gain = ng;
+        ep_free(&ep, p9); ep_free(&ep, kb); ep_free(&ep, bx);
+    }
+    if (glow > 1e-9) {
+        static const double GLOWC[3] = {0.15, 0.5, 0.6};
+        int beat = ep_assign(&ep, "floor(6000*(T+%.12g)+0.5)", tofs);
+        int v7 = ep_assign(&ep, "7");
+        int hh = ep_hash3_consume(&ep, beat, v7, 26u);
+        int p12 = ep_assign(&ep, "-0.04+0.125*(ld(%d)/4294967296.0)", hh);
+        int expo = ep_assign(&ep, "1-%.12g*(%.9g-ld(%d))", glow, GLOWC[ch], p12);
+        int nv = ep_assign(&ep, "pow(clip(ld(%d)*ld(%d),0,1),ld(%d))", v, gain, expo);
+        ep_free(&ep, v); v = nv;
+        ep_free(&ep, hh); ep_free(&ep, p12); ep_free(&ep, expo);
+    } else {
+        int nv = ep_assign(&ep, "clip(ld(%d)*ld(%d),0,1)", v, gain);
+        ep_free(&ep, v); v = nv;
+    }
+    ep_free(&ep, gain);
+    int rounded = ep_assign(&ep, "clip(ld(%d)*255,0,255)", v);
+    ep_free(&ep, v);
+    ep_finish(&ep, rounded, out);
+    ep_free(&ep, rounded);
+}
+
+static void tv_u_expr(Str *out, double amp, int w)
+{
+    sa(out, "((st(0,(lum(X,Y+1)-32768)/4096)*0)+"
+            "(st(1,(lum(X,Y)-32768)/4096)*0)+"
+            "(st(2,X-%.12g*(ld(0)+(ld(1)-ld(0))*X/%.12g))*0)+"
+            "((ld(2)-%.12g*floor(ld(2)/%.12g))))",
+       amp, (double)w, (double)w, (double)w);
+}
+
+static void fx_geq_tv(Str *f, const Fx *e, int w, int h, double fps, double tofs, int lbl, int idx)
+{
+    double z = fx_clamp(e->p[0], 1, 4);          /* legacy Detail zoom is stored as size 1..4 */
+    double grill = fx_clamp(e->p[1], 0, 1), lines = fx_clamp(e->p[2], 0, 1);
+    double lineSync = fx_clamp(e->p[3], 0, 1), vertical = fx_clamp(e->p[4], 0, 1);
+    double scan = fx_clamp(e->p[5], 0, 1), glow = fx_clamp(e->p[6], 0, 1), snow = fx_clamp(e->p[7], 0, 1);
+    if (!grill && !lines && lineSync == 1 && vertical == 1 && !scan && !glow && !snow) return;
+    double p1 = (1.0 - lineSync) * 0.3255 * w;
+    double p2 = 4.567 / (h * z);
+    double steep = ((1920.0 / w) * h) / 1080.0;
+    double p4 = 0.75 * fmax(grill, snow);
+    double p5 = ((12.82 / 1920.0) * w * z) / 4.0;
+    double p6 = (12.0172 / 1080.0) * h * z;
+    double rollStep = (1.0 / fmax(vertical, 0.001) - 1.0) * z * h;
+    int need_color = p4 > 1e-9 || lines > 1e-9 || scan > 1e-9 || glow > 1e-9;
+    Str er = {0}, eg = {0}, eb = {0};
+    if (need_color) {
+        tv_color_channel_expr(&er, 0, w, h, tofs, z, p4, p5, p6, snow, lines, scan, glow, grill, lineSync);
+        tv_color_channel_expr(&eg, 1, w, h, tofs, z, p4, p5, p6, snow, lines, scan, glow, grill, lineSync);
+        tv_color_channel_expr(&eb, 2, w, h, tofs, z, p4, p5, p6, snow, lines, scan, glow, grill, lineSync);
+    }
+
+    char T[24][48];
+    for (int i = 0; i < 24; i++) {
+        char sfx[16];
+        snprintf(sfx, sizeof sfx, "tv%d", i);
+        fx_label(T[i], sizeof T[i], lbl, idx, sfx);
+    }
+    int have_tear = p1 > 1e-9;
+    int have_roll = rollStep > 1e-12;
+    if (have_tear) {
+        Str tear = {0}, u = {0}, xexpr = {0}, fexpr = {0}, dexpr = {0}, yexpr = {0};
+        tv_tear_expr(&tear, p2, tofs);
+        sa(f, ",format=rgba,split[%s][%s];", T[0], T[1]);
+        sa(f, "nullsrc=s=1x%d:r=%g,format=gray16le,geq=lum='%s'[%s];",
+           h + 1, fps, tear.s, T[2]);
+        sa(f, "[%s]scale=%d:%d:flags=neighbor,format=gray16le,split=3[%s][%s][%s];",
+           T[2], w, h + 1, T[3], T[4], T[5]);
+        tv_u_expr(&u, p1, w);
+        sa(&xexpr, "(st(3,%s)*0)+floor(ld(3))", u.s);
+        sa(&fexpr, "(st(3,%s)*0)+clip(65535*(ld(3)-floor(ld(3))),0,65535)", u.s);
+        sa(f, "[%s]format=gray16le,geq=lum='%s'[%s];", T[3], xexpr.s, T[6]);
+        sa(f, "[%s]crop=%d:%d:0:0,format=gray16le,split=2[%s][%s];", T[6], w, h, T[7], T[19]);
+        sa(f, "[%s]format=gray16le,geq=lum='if(lt(lum(X,Y)+1,%.9g),lum(X,Y)+1,0)'[%s];",
+           T[19], (double)w, T[8]);
+        sa(&yexpr, "((Y+floor(%.12g*(T+%.12g)+1e-9))-%.12g*floor((Y+floor(%.12g*(T+%.12g)+1e-9))/%.12g))",
+           rollStep, tofs, (double)h, rollStep, tofs, (double)h);
+        sa(f, "nullsrc=s=%dx%d:r=%g,format=gray16le,geq=lum='%s',split[%s][%s];",
+           w, h, fps, yexpr.s, T[9], T[10]);
+        sa(f, "[%s]format=gray16le,geq=lum='%s'[%s];", T[4], fexpr.s, T[11]);
+        sa(f, "[%s]crop=%d:%d:0:0,format=gray,format=rgba[%s];", T[11], w, h, T[12]);
+        sa(&dexpr, "(st(0,(lum(X,Y+1)-32768)/4096)*0)+(st(1,(lum(X,Y)-32768)/4096)*0)+"
+                   "clip(65535*max(0,1-0.18*max(0,abs(ld(1)-ld(0))*%.12g-3.4)),0,65535)",
+           p1 * steep);
+        sa(f, "[%s]format=gray16le,geq=lum='%s'[%s];", T[5], dexpr.s, T[13]);
+        sa(f, "[%s]crop=%d:%d:0:0,format=gray,format=rgba[%s];", T[13], w, h, T[14]);
+        sa(f, "[%s][%s][%s]remap=fill=black:format=color,format=rgba[%s];", T[0], T[7], T[9], T[15]);
+        sa(f, "[%s][%s][%s]remap=fill=black:format=color,format=rgba[%s];", T[1], T[8], T[10], T[16]);
+        sa(f, "[%s][%s][%s]maskedmerge[%s];", T[15], T[16], T[12], T[17]);
+        sa(f, "[%s][%s]blend=all_mode=multiply:all_opacity=1[%s];", T[17], T[14], T[18]);
+        if (need_color) {
+            sa(f, "[%s]format=rgba,geq=r='%s':g='%s':b='%s':a='alpha(X,Y)'",
+               T[18], er.s, eg.s, eb.s);
+        } else {
+            sa(f, "[%s]format=rgba", T[18]);
+        }
+        sfree(&tear); sfree(&u); sfree(&xexpr); sfree(&fexpr); sfree(&dexpr); sfree(&yexpr);
+    } else if (have_roll) {
+        Str yexpr = {0};
+        sa(f, ",format=rgba[%s];", T[0]);
+        sa(f, "nullsrc=s=%dx%d:r=%g,format=gray16le,geq=lum='X'[%s];", w, h, fps, T[1]);
+        sa(&yexpr, "((Y+floor(%.12g*(T+%.12g)+1e-9))-%.12g*floor((Y+floor(%.12g*(T+%.12g)+1e-9))/%.12g))",
+           rollStep, tofs, (double)h, rollStep, tofs, (double)h);
+        sa(f, "nullsrc=s=%dx%d:r=%g,format=gray16le,geq=lum='%s'[%s];", w, h, fps, yexpr.s, T[2]);
+        sa(f, "[%s][%s][%s]remap=fill=black:format=color,format=rgba[%s];", T[0], T[1], T[2], T[3]);
+        if (need_color) {
+            sa(f, "[%s]format=rgba,geq=r='%s':g='%s':b='%s':a='alpha(X,Y)'",
+               T[3], er.s, eg.s, eb.s);
+        } else {
+            sa(f, "[%s]format=rgba", T[3]);
+        }
+        sfree(&yexpr);
+    } else if (need_color) {
+        sa(f, ",format=rgba,geq=r='%s':g='%s':b='%s':a='alpha(X,Y)'", er.s, eg.s, eb.s);
+    }
+    sfree(&er); sfree(&eg); sfree(&eb);
+}
+
+
+/* ---- Newsprint (SandBox 0.2.6) -----------------------------------------
+ * The halftone grid, blurred dot source and three ink types are the measured
+ * VEGAS arithmetic.  A loop over the 4x5 nearby cells is unrolled into a geq
+ * expression (at most 7 of ffmpeg's 10 st() variables are live). */
+static void newsprint_loop_expr(Str *out, int type, int ch, int w, int h,
+                                double cell, double p3, double p4, int p5)
+{
+    (void)w; (void)h;
+    ExprProg ep;
+    memset(&ep, 0, sizeof ep);
+    int ci = ep_assign(&ep, "floor((X+0.5)/%.12g-%.12g)", cell, p3);
+    int cj = ep_assign(&ep, "floor((Y+0.5)/%.12g-%.12g)", cell, p4);
+    int sum = ep_assign(&ep, "0");
+    for (int dj = -1; dj <= 2; dj++) {
+        for (int di = -2; di <= 2; di++) {
+            int cx = ep_assign(&ep,
+                "(ld(%d)+%d+if(gt((ld(%d)+%d+%.12g)-2*floor((ld(%d)+%d+%.12g)/2),0.5),0.5,0)+%.12g)*%.12g",
+                ci, di, cj, dj, (double)p5, cj, dj, (double)p5, p3, cell);
+            int cy = ep_assign(&ep, "(ld(%d)+%d+%.12g)*%.12g", cj, dj, p4, cell);
+            if (type == 1) {
+                int r = ep_assign(&ep, "%.12g*(1-p(ld(%d)-0.5,ld(%d)-0.5)/255)",
+                                  cell * 0.625, cx, cy);
+                ep_set(&ep, r, "if(gt(ld(%d),%.12g),clip(ld(%d)-hypot((X+0.5)-ld(%d),(Y+0.5)-ld(%d))+0.5,0,1)*min(1,2*ld(%d)),0)",
+                       r, 1.0 / 255.0, r, cx, cy, r);
+                ep_set(&ep, sum, "ld(%d)+ld(%d)", sum, r);
+                ep_free(&ep, r);
+            } else {
+                int r = ep_assign(&ep,
+                    "%.12g*(1-(0.299*r(ld(%d)-0.5,ld(%d)-0.5)+0.587*g(ld(%d)-0.5,ld(%d)-0.5)+0.114*b(ld(%d)-0.5,ld(%d)-0.5))/255)",
+                    cell * 0.625, cx, cy, cx, cy, cx, cy);
+                const char *fn = ch == 0 ? "r" : ch == 1 ? "g" : "b";
+                int m = ep_assign(&ep, "%s(ld(%d)-0.5,ld(%d)-0.5)/255", fn, cx, cy);
+                if (type == 0) {
+                    ep_set(&ep, m, "if(gt(ld(%d),%.12g),(1-ld(%d))*clip(ld(%d)-hypot((X+0.5)-ld(%d),(Y+0.5)-ld(%d))+0.5,0,1)*min(1,2*ld(%d)),0)",
+                           r, 1.0 / 255.0, m, r, cx, cy, r);
+                } else {
+                    Str dist = {0};
+                    if (ch == 0)
+                        sa(&dist, "hypot((X+0.5)-ld(%d),(Y+0.5)-ld(%d)-ld(%d)/4)", cx, cy, r);
+                    else if (ch == 1)
+                        sa(&dist, "hypot((X+0.5)-ld(%d)-ld(%d)/4,(Y+0.5)-ld(%d)+ld(%d)/4)", cx, r, cy, r);
+                    else
+                        sa(&dist, "hypot((X+0.5)-ld(%d)+ld(%d)/4,(Y+0.5)-ld(%d)+ld(%d)/4)", cx, r, cy, r);
+                    ep_set(&ep, m, "if(gt(ld(%d),%.12g),(1-ld(%d))*clip(ld(%d)-(%s)+0.5,0,1)*min(1,2*ld(%d)),0)",
+                           r, 1.0 / 255.0, m, r, dist.s, r);
+                    sfree(&dist);
+                }
+                ep_set(&ep, sum, "ld(%d)+ld(%d)", sum, m);
+                ep_free(&ep, m); ep_free(&ep, r);
+            }
+            ep_free(&ep, cx); ep_free(&ep, cy);
+        }
+    }
+    int res = ep_assign(&ep, "255*clip(1-ld(%d),0,1)", sum);
+    ep_free(&ep, sum);
+    ep_finish(&ep, res, out);
+    ep_free(&ep, res);
+}
+
+static void fx_geq_newsprint(Str *f, const Fx *e, int w, int h, int lbl, int idx)
+{
+    int type = (int)fx_clamp(e->ip[0], 0, 2);
+    double dot = fx_clamp(e->p[0], 0, 1);
+    double longer = w > h ? w : h;
+    double cell = (longer * dot) / 20.0 + 3.0;
+    double half = (h - h / cell) / 2.0;
+    double p3 = -fmod((w - w / cell) / 2.0, 1.0);
+    double p4 = -fmod(half, 1.0);
+    int ih = (int)trunc(half);
+    int p5 = (ih % 2 == 0) ? 1 : 0;
+    double p2 = dot < 0.15 ? 1.0 - dot / 0.15 : 0.0;
+    double sigma = cell * 0.28868;
+    int margin = (int)ceil(3.5 * sigma) + 1;
+    if (margin < 1) margin = 1;
+    if (margin > 512) margin = 512;
+    int use_orig = p2 > 1e-9;
+
+    char T[12][48];
+    for (int i = 0; i < 12; i++) {
+        char sfx[16];
+        snprintf(sfx, sizeof sfx, "np%d", i);
+        fx_label(T[i], sizeof T[i], lbl, idx, sfx);
+    }
+    if (use_orig)
+        sa(f, ",format=rgba,split=3[%s][%s][%s];", T[0], T[1], T[2]);
+    else
+        sa(f, ",format=rgba,split=2[%s][%s];", T[0], T[1]);
+    sa(f, "[%s]format=rgba,geq=r='r(X,Y)*alpha(X,Y)/255':g='g(X,Y)*alpha(X,Y)/255'"
+          ":b='b(X,Y)*alpha(X,Y)/255':a='alpha(X,Y)',pad=%d:%d:%d:%d:color=black@0,"
+          "gblur=sigma=%.6f,crop=%d:%d:%d:%d[%s];",
+       T[1], w + 2 * margin, h + 2 * margin, margin, margin, sigma, w, h, margin, margin, T[3]);
+    if (type == 1) {
+        char lexpr[512];
+        snprintf(lexpr, sizeof lexpr,
+                 "if(gt(alpha(X,Y),0.000001),255*(0.299*r(X,Y)+0.587*g(X,Y)+0.114*b(X,Y))/alpha(X,Y),0)");
+        sa(f, "[%s]format=rgba,geq=r='%s':g='%s':b='%s':a='255',format=gray[%s];",
+           T[3], lexpr, lexpr, lexpr, T[4]);
+        Str pe = {0};
+        newsprint_loop_expr(&pe, 1, 0, w, h, cell, p3, p4, p5);
+        sa(f, "[%s]format=gray,geq=lum='%s'[%s];", T[4], pe.s, T[5]);
+        sfree(&pe);
+        const char *res = T[5];
+        if (use_orig) {
+            sa(f, "[%s]format=rgba,geq=r='0.299*r(X,Y)+0.587*g(X,Y)+0.114*b(X,Y)'"
+                  ":g='0.299*r(X,Y)+0.587*g(X,Y)+0.114*b(X,Y)'"
+                  ":b='0.299*r(X,Y)+0.587*g(X,Y)+0.114*b(X,Y)',format=gray[%s];",
+               T[2], T[6]);
+            sa(f, "[%s][%s]blend=all_expr='A*(1-%.12g)+B*%.12g'[%s];", T[5], T[6], T[7]);
+            res = T[7];
+        }
+        sa(f, "[%s]format=rgba,alphaextract[%s];", T[0], T[8]);
+        sa(f, "[%s]format=gray,format=rgba[%s];[%s][%s]alphamerge", res, T[9], T[9], T[8]);
+    } else {
+        sa(f, "[%s]format=rgba,geq=r='if(gt(alpha(X,Y),0.000001),r(X,Y)*255/alpha(X,Y),0)'"
+              ":g='if(gt(alpha(X,Y),0.000001),g(X,Y)*255/alpha(X,Y),0)'"
+              ":b='if(gt(alpha(X,Y),0.000001),b(X,Y)*255/alpha(X,Y),0)':a='255',format=rgb24[%s];",
+           T[3], T[4]);
+        Str er = {0}, eg = {0}, eb = {0};
+        newsprint_loop_expr(&er, type, 0, w, h, cell, p3, p4, p5);
+        newsprint_loop_expr(&eg, type, 1, w, h, cell, p3, p4, p5);
+        newsprint_loop_expr(&eb, type, 2, w, h, cell, p3, p4, p5);
+        sa(f, "[%s]format=rgb24,geq=r='%s':g='%s':b='%s'[%s];", T[4], er.s, eg.s, eb.s, T[5]);
+        sfree(&er); sfree(&eg); sfree(&eb);
+        const char *res = T[5];
+        if (use_orig) {
+            sa(f, "[%s]format=rgb24[%s];", T[2], T[6]);
+            sa(f, "[%s][%s]blend=all_expr='A*(1-%.12g)+B*%.12g'[%s];", T[5], T[6], p2, p2, T[7]);
+            res = T[7];
+        }
+        sa(f, "[%s]format=rgba,alphaextract[%s];", T[0], T[8]);
+        sa(f, "[%s]format=rgba[%s];[%s][%s]alphamerge", res, T[9], T[9], T[8]);
+    }
+}
+
+static void fx_flare_shape(Str *out, int shape, double ex, double ey, double rad,
+                           const double *rays)
+{
+    char u[128], v[128], d[512], hex[1024];
+    snprintf(u, sizeof u, "(%.9g-X)/%.9g", ex, rad);
+    snprintf(v, sizeof v, "(%.9g-Y)/%.9g", ey, rad);
+    snprintf(d, sizeof d, "hypot(%s,%s)", u, v);
+    snprintf(hex, sizeof hex, "max(abs(%s)*0.8660254+abs(%s)*0.5,abs(%s))", u, v, v);
+    if (shape == 0) {
+        sa(out, "if(lt(%s,1),1-clip((%s-0.8)/0.2,0,1),0)", d, d);
+    } else if (shape == 1) {
+        sa(out, "if(lt(%s,1),max(0,1-abs(%s-0.85)/0.15),0)", d, d);
+    } else if (shape == 2) {
+        sa(out, "if(lt(%s,1),pow(1-%s,2),0)", d, d);
+    } else if (shape == 3) {
+        sa(out, "if(lt(%s,1),if(gte(%s,1),0,if(lt(%s,0.2),%s/0.2,(1-%s)/0.8)),0)",
+           d, hex, hex, hex, hex);
+    } else if (shape == 4) {
+        sa(out, "if(lt(%s,1),pow(1-min(1,%s),2),0)", d, hex);
+    } else {
+        Str a = {0}, ray = {0};
+        sa(&a, "mod(atan2(%s,%s)/(2*PI),1)*64", v, u);
+        sa(&ray, "%.9g+(%.9g)*(%s-63)", rays[63], rays[0] - rays[63], a.s);
+        for (int k = 62; k >= 0; k--) {
+            Str nr = {0};
+            sa(&nr, "if(lt(%s,%d),%.9g+(%.9g)*(%s-%d),%s)",
+               a.s, k + 1, rays[k], rays[(k + 1) % 64] - rays[k], a.s, k, ray.s);
+            sfree(&ray); ray = nr;
+        }
+        sa(out, "if(lt(%s,1),pow(max(0,1-%s/(1-min(1,%s/0.3)+min(1,%s/0.3)*(%s))),3),0)",
+           d, d, d, d, ray.s);
+        sfree(&a); sfree(&ray);
+    }
+}
+
+static void fx_geq_lensflare(Str *f, const Fx *e, int w, int h)
+{
+    int lt = (int)fx_clamp(e->p[5], 0, 4);
+    if (lt < 0 || lt >= (int)(sizeof LENS_N / sizeof LENS_N[0])) lt = 0;
+    double intensity = fx_clamp(e->p[7], 0, 2);
+    double blend = fx_clamp(e->p[8], 0, 1);
+    if (intensity <= 0 || blend <= 0) return;
+    double size = fmax(0, e->p[9]), perspective = fx_clamp(e->p[10], -1, 1);
+    double tint = fx_clamp(e->p[6], 0, 1);
+    double lx = e->p[3], ly = -e->p[4];
+    double light[3] = { fx_clamp(e->p[0], 0, 1), fx_clamp(e->p[1], 0, 1), fx_clamp(e->p[2], 0, 1) };
+    double lean = sin(-perspective * M_PI / 2.0);
+    double rays[64];
+    for (int k = 0; k < 64; k++)
+        rays[k] = 0.35 + 0.65 * (double)(fx_hash32((uint32_t)k, 0x5ca7u, 0x1e75u) & 0xffffu) / 65535.0;
+    const LensElem *els = LENSES[lt];
+    int nn = LENS_N[lt];
+    Str ar = {0}, ag = {0}, ab = {0};
+    sa(&ar, "0"); sa(&ag, "0"); sa(&ab, "0");
+    for (int i = 0; i < nn; i++) {
+        const LensElem *el = &els[i];
+        double rad = pow(2.0, (el->t - 1) * lean) * size * el->big * (w < h ? w : h);
+        if (rad <= 1e-6) continue;
+        double ex = (lx * (1 - el->t) + 1) * w / 2.0;
+        double ey = (ly * (1 - el->t) + 1) * h / 2.0;
+        Str shape = {0};
+        fx_flare_shape(&shape, el->shape, ex, ey, rad, rays);
+        double cr = ((1 - tint) * el->r + tint * light[0]) * el->power * intensity;
+        double cg = ((1 - tint) * el->g + tint * light[1]) * el->power * intensity;
+        double cb = ((1 - tint) * el->b + tint * light[2]) * el->power * intensity;
+        sa(&ar, "+%.9g*(%s)", cr, shape.s);
+        sa(&ag, "+%.9g*(%s)", cg, shape.s);
+        sa(&ab, "+%.9g*(%s)", cb, shape.s);
+        sfree(&shape);
+    }
+    sa(f, ",format=rgba,geq=r='clip(r(X,Y)+(%s)*%.9g*255,0,255)'"
+          ":g='clip(g(X,Y)+(%s)*%.9g*255,0,255)'"
+          ":b='clip(b(X,Y)+(%s)*%.9g*255,0,255)':a='alpha(X,Y)'",
+       ar.s, blend, ag.s, blend, ab.s, blend);
+    sfree(&ar); sfree(&ag); sfree(&ab);
+}
+
+/* Error function used by Border's blurred sides (SandBox 0.2.6). */
+static void fx_phi_expr(Str *out, const char *z)
+{
+    Str x = {0}, t = {0}, poly = {0};
+    sa(&x, "(abs(%s)/1.4142135623730951)", z);
+    sa(&t, "(1/(1+0.3275911*%s))", x.s);
+    sa(&poly, "(0.254829592+%s*(-0.284496736+%s*(1.421413741+%s*(-1.453152027+%s*1.061405429))))",
+       t.s, t.s, t.s, t.s);
+    sa(out, "0.5*(1+if(lt(%s,0),-1,1)*(1-(%s)*(%s)*exp(-(%s)*(%s))))",
+       z, t.s, poly.s, x.s, x.s);
+    sfree(&x); sfree(&t); sfree(&poly);
+}
+
+static void fx_geq_border(Str *f, const Fx *e, int w, int h)
+{
+    double size = fx_clamp(e->p[0], 0, 1);
+    double width = size * w / 2.0;
+    if (width <= 1e-6) return;
+    int btype = e->ip[0] == 1 ? 0 : e->ip[0] == 0 ? 1 : 2;
+    double cr = fx_clamp(e->p[2], 0, 1), cg = fx_clamp(e->p[3], 0, 1), cb = fx_clamp(e->p[4], 0, 1);
+    double ca = fx_clamp(e->p[5], 0, 1);
+    double ang = e->p[1] * M_PI / 180.0;
+    if (btype == 0) {
+        double p2 = 0.446 * width;
+        Str zx1 = {0}, zx2 = {0}, zy1 = {0}, zy2 = {0};
+        sa(&zx1, "((X+0.5)-%.9g)/%.9g", width, p2);
+        sa(&zx2, "((X+0.5)-(%.9g-%.9g))/%.9g", (double)w, width, p2);
+        sa(&zy1, "((Y+0.5)-%.9g)/%.9g", width, p2);
+        sa(&zy2, "((Y+0.5)-(%.9g-%.9g))/%.9g", (double)h, width, p2);
+        Str px1 = {0}, px2 = {0}, py1 = {0}, py2 = {0};
+        fx_phi_expr(&px1, zx1.s); fx_phi_expr(&px2, zx2.s);
+        fx_phi_expr(&py1, zy1.s); fx_phi_expr(&py2, zy2.s);
+        sa(f, ",format=rgba,geq=r='r(X,Y)'"
+              ":g='g(X,Y)'"
+              ":b='b(X,Y)'"
+              ":a='clip(alpha(X,Y)*max(0,(%s)-(%s))*max(0,(%s)-(%s)),0,255)'",
+           px1.s, px2.s, py1.s, py2.s);
+        sfree(&zx1); sfree(&zx2); sfree(&zy1); sfree(&zy2);
+        sfree(&px1); sfree(&px2); sfree(&py1); sfree(&py2);
+        return;
+    }
+    if (btype == 1) {
+        double p3 = fmin(width, w / 2.0), p4 = fmin(width, h / 2.0);
+        double kshade[4][3];
+        for (int i = 0; i < 4; i++) {
+            double k = 1.05 + 0.7 * cos(90.0 * i * M_PI / 180.0 - ang);
+            kshade[i][0] = cr * k; kshade[i][1] = cg * k; kshade[i][2] = cb * k;
+        }
+        Str d0 = {0}, d1 = {0}, d2 = {0}, d3 = {0};
+        sa(&d0, "((Y+0.5)/%.9g)", p4);
+        sa(&d1, "((%.9g-(X+0.5))/%.9g)", (double)w, p3);
+        sa(&d2, "((%.9g-(Y+0.5))/%.9g)", (double)h, p4);
+        sa(&d3, "((X+0.5)/%.9g)", p3);
+        Str dm = {0};
+        sa(&dm, "min(min(%s,%s),min(%s,%s))", d0.s, d1.s, d2.s, d3.s);
+        const char *shade = "(if(lte(%s,%s)*lte(%s,%s)*lte(%s,%s),%.9g,"
+                            "if(lte(%s,%s)*lte(%s,%s),%.9g,"
+                            "if(lte(%s,%s),%.9g,%.9g))))";
+        sa(f, ",format=rgba,geq=");
+        const char *cfg[3] = {"r", "g", "b"};
+        for (int ch = 0; ch < 3; ch++) {
+            char sh[1024];
+            snprintf(sh, sizeof sh, shade,
+                     d0.s, d1.s, d0.s, d2.s, d0.s, d3.s, kshade[0][ch],
+                     d1.s, d2.s, d1.s, d3.s, kshade[1][ch],
+                     d2.s, d3.s, kshade[2][ch], kshade[3][ch]);
+            char tail[1600];
+            snprintf(tail, sizeof tail, "%s%s='if(gte(%s,1),%s(X,Y),min(%s(X,Y)*(%s),alpha(X,Y)))'",
+                     ch ? ":" : "", cfg[ch], dm.s, cfg[ch], cfg[ch], sh);
+            sa(f, "%s", tail);
+        }
+        sa(f, ":a='alpha(X,Y)'");
+        sfree(&d0); sfree(&d1); sfree(&d2); sfree(&d3); sfree(&dm);
+        return;
+    }
+    /* Solid border. */
+    Str ax = {0}, ay = {0};
+    sa(&ax, "clip(min((X+0.5)+0.5,%.9g-%.9g)-max((X+0.5)-0.5,%.9g),0,1)", (double)w, width, width);
+    sa(&ay, "clip(min((Y+0.5)+0.5,%.9g-%.9g)-max((Y+0.5)-0.5,%.9g),0,1)", (double)h, width, width);
+    sa(f, ",format=rgba,geq="
+          "r='clip(r(X,Y)*(%s)*(%s)+%.9g*255*(1-(%s)*(%s))*(%.9g),0,255)'"
+          ":g='clip(g(X,Y)*(%s)*(%s)+%.9g*255*(1-(%s)*(%s))*(%.9g),0,255)'"
+          ":b='clip(b(X,Y)*(%s)*(%s)+%.9g*255*(1-(%s)*(%s))*(%.9g),0,255)'"
+          ":a='clip(alpha(X,Y)*(%s)*(%s)+255*(1-(%s)*(%s))*(%.9g),0,255)'",
+       ax.s, ay.s, cr, ax.s, ay.s, ca, ax.s, ay.s, cg, ax.s, ay.s, ca,
+       ax.s, ay.s, cb, ax.s, ay.s, ca, ax.s, ay.s, ax.s, ay.s, ca);
+    sfree(&ax); sfree(&ay);
+}
+
+/* VEGAS Bump Map (SandBox 0.2.6): one-pixel gradients of the chosen channel,
+ * a directional/spot/ominous light with diffuse and specular shading. */
+static void fx_geq_bump(Str *f, const Fx *e, int w, int h)
+{
+    int type = (int)fx_clamp(e->ip[0], 0, 2);
+    double intensity = fx_clamp(e->p[0], 0, 1), focus = fx_clamp(e->p[1], 0, 1);
+    double ambience = fx_clamp(e->p[2], 0, 1), shininess = fx_clamp(e->p[3], 0, 1);
+    double height = fx_clamp(e->p[4], 0, 1);
+    int chan = (int)fx_clamp(e->p[5], 0, 3);
+    int whiteHigh = e->p[6] != 0;
+    double sx = e->p[7], sy = e->p[8], sz = e->p[9];
+    double dx = e->p[10], dy = e->p[11];
+    double ax0 = sx - (type == 1 ? dx : 0), ay0 = sy - (type == 1 ? dy : 0), az0 = sz;
+    double al = hypot(ax0, hypot(ay0, az0));
+    double ax = 0, ay = 0, az = 1;
+    if (al > 1e-7) { ax = ax0 / al; ay = ay0 / al; az = az0 / al; }
+    double cone = cos(focus * M_PI / 4.0);
+    double gsc = fmax(w, h) * 0.0015625 * height * height * 0.0625 * (whiteHigh ? 1.0 : -1.0);
+    int longer = w > h ? w : h;
+    const char *ch = chan == 0 ? "r" : chan == 1 ? "g" : chan == 2 ? "b" : "alpha";
+    Str len = {0}, d = {0}, reach = {0};
+    Str GX = {0}, GY = {0};
+    sa(&GX, "((%s(clip(X-1,0,%d),clip(Y-1,0,%d))+%s(clip(X-1,0,%d),Y)+%s(clip(X-1,0,%d),clip(Y+1,0,%d)))"
+            "-(%s(clip(X+1,0,%d),clip(Y-1,0,%d))+%s(clip(X+1,0,%d),Y)+%s(clip(X+1,0,%d),clip(Y+1,0,%d))))*%.9g",
+       ch, w - 1, h - 1, ch, w - 1, ch, w - 1, h - 1,
+       ch, w - 1, h - 1, ch, w - 1, ch, w - 1, h - 1, gsc);
+    sa(&GY, "((%s(clip(X-1,0,%d),clip(Y+1,0,%d))+%s(X,clip(Y+1,0,%d))+%s(clip(X+1,0,%d),clip(Y+1,0,%d)))"
+            "-(%s(clip(X-1,0,%d),clip(Y-1,0,%d))+%s(X,clip(Y-1,0,%d))+%s(clip(X+1,0,%d),clip(Y-1,0,%d))))*%.9g",
+       ch, w - 1, h - 1, ch, h - 1, ch, w - 1, h - 1,
+       ch, w - 1, h - 1, ch, h - 1, ch, w - 1, h - 1, gsc);
+    sa(&len, "sqrt((%s)*(%s)+(%s)*(%s)+1)", GX.s, GX.s, GY.s, GY.s);
+    Str Lx = {0}, Ly = {0}, Lz = {0}, far = {0};
+    char numbuf[64];
+    if (type == 0) {
+        snprintf(numbuf, sizeof numbuf, "%.9g", ax); sa(&Lx, "%s", numbuf);
+        snprintf(numbuf, sizeof numbuf, "%.9g", ay); sa(&Ly, "%s", numbuf);
+        snprintf(numbuf, sizeof numbuf, "%.9g", az); sa(&Lz, "%s", numbuf);
+        sa(&reach, "1");
+    } else {
+        double p14 = 2.0 / (double)longer;
+        Str vx = {0}, vy = {0}, vz = {0};
+        sa(&vx, "(%.9g-(X-%.9g)*%.9g)", sx, w / 2.0, p14);
+        sa(&vy, "(%.9g-(%.9g-Y)*%.9g)", sy, h / 2.0, p14);
+        sa(&vz, "%.9g", sz);
+        sa(&far, "max(1e-6,sqrt((%s)*(%s)+(%s)*(%s)+(%s)*(%s)))", vx.s, vx.s, vy.s, vy.s, vz.s, vz.s);
+        sa(&Lx, "(%s)/(%s)", vx.s, far.s);
+        sa(&Ly, "(%s)/(%s)", vy.s, far.s);
+        sa(&Lz, "(%s)/(%s)", vz.s, far.s);
+        if (type == 1) {
+            Str beam = {0};
+            sa(&beam, "clip(((((%s)*(%.9g)+(%s)*(%.9g)+(%s)*(%.9g))/(%s))-%.9g)/(1-%.9g),0,1)",
+               vx.s, ax, vy.s, ay, vz.s, az, far.s, cone, cone);
+            sa(&reach, "(2/(%s))*(2*(%s)*(%s))", far.s, beam.s, beam.s);
+            sfree(&beam);
+        } else {
+            sa(&reach, "(2/(%s))", far.s);
+        }
+        sfree(&vx); sfree(&vy); sfree(&vz);
+    }
+    sa(&d, "((%s)*(%s)+(%s)*(%s)+(%s))/(%s)", GX.s, Lx.s, GY.s, Ly.s, Lz.s, len.s);
+    Str k = {0};
+    sa(&k, "max(0,(pow(max(0.01,2*(%s)/(%s)-(%s)),%.9g*8+4)*%.9g*0.5+(%s)*(0.6-%.9g*0.2))*%.9g*8*(%s)+2*%.9g)",
+       d.s, len.s, Lz.s, shininess, shininess, d.s, shininess, intensity, reach.s, ambience);
+    sa(f, ",format=rgba,geq=r='min(r(X,Y)*(%s),alpha(X,Y))'"
+          ":g='min(g(X,Y)*(%s),alpha(X,Y))'"
+          ":b='min(b(X,Y)*(%s),alpha(X,Y))':a='alpha(X,Y)'", k.s, k.s, k.s);
+    sfree(&GX); sfree(&GY); sfree(&len); sfree(&d); sfree(&Lx); sfree(&Ly); sfree(&Lz);
+    sfree(&far); sfree(&reach); sfree(&k);
 }
 
 static void effects(Str *f, Project *P, Clip *c, int w, int h, const char *workdir, int lbl, double tofs)
@@ -2870,35 +3939,14 @@ static void effects(Str *f, Project *P, Clip *c, int w, int h, const char *workd
             break;
         }
         case FXE_TV:
+            fx_geq_tv(f, e, w, h, P->fps, tofs, lbl, idx);
+            break;
         case FXE_WAVEV: {
-            if (e->type == FXE_TV) {
-                double sync = fx_clamp(e->p[3], 0, 1);
-                sa(f, "[%s];nullsrc=s=%dx%d:r=%g,format=gray16le,geq=lum='"
-                      "mod(mod(X+(1-%.9f)*2*(sin(Y/50+(N+%.6f)*0.28)*(13-Y/70)+sin(Y/45-(N+%.6f)*0.33)*(12.1-Y/75)+sin(Y/40+(N+%.6f)*0.38)*(11.2-Y/80)+sin(Y/35-(N+%.6f)*0.43)*(10.3-Y/85)+sin(Y/30+(N+%.6f)*0.48)*(9.4-Y/90)+sin(Y/25-(N+%.6f)*0.53)*(8.5-Y/95)+sin(Y/20+(N+%.6f)*0.58)*(7.6-Y/100)+sin(Y/15-(N+%.6f)*0.63)*(6.7-Y/105)+sin(Y/11+(N+%.6f)*0.68)*(5.8-Y/110)+sin(Y/8-(N+%.6f)*0.73)*(4.9-Y/115)+sin(Y/5+(N+%.6f)*0.78)*(4.0-Y/120)+sin(Y/3-(N+%.6f)*0.85)*(3.0-Y/125)),W)+W,W)'[%s];",
-                   l1, w, h, P->fps, sync,
-                   tofs * P->fps, tofs * P->fps, tofs * P->fps, tofs * P->fps, tofs * P->fps, tofs * P->fps,
-                   tofs * P->fps, tofs * P->fps, tofs * P->fps, tofs * P->fps, tofs * P->fps, tofs * P->fps, l2);
-                sa(f, "nullsrc=s=%dx%d:r=%g,format=gray16le,geq=lum='Y'[%s];", w, h, P->fps, l3);
-            } else {
-                sa(f, "[%s];nullsrc=s=%dx%d:r=%g,format=gray16le,geq=lum='X'[%s];", l1, w, h, P->fps, l2);
-                sa(f, "nullsrc=s=%dx%d:r=%g,format=gray16le,geq=lum='Y+%.6f*sin(2*PI*1.5*X/%d+(T+%.6f)*8)+"
-                      "%.6f*sin(2*PI*3.0*X/%d-(T+%.6f)*5)'[%s];", w, h, P->fps,
-                   h * 0.035 / 0.9, w, tofs, h / 60.0, w, tofs, l3);
-            }
+            sa(f, "[%s];nullsrc=s=%dx%d:r=%g,format=gray16le,geq=lum='X'[%s];", l1, w, h, P->fps, l2);
+            sa(f, "nullsrc=s=%dx%d:r=%g,format=gray16le,geq=lum='Y+%.6f*sin(2*PI*1.5*X/%d+(T+%.6f)*8)+"
+                  "%.6f*sin(2*PI*3.0*X/%d-(T+%.6f)*5)'[%s];", w, h, P->fps,
+               h * 0.035 / 0.9, w, tofs, h / 60.0, w, tofs, l3);
             sa(f, "[%s][%s][%s]remap=fill=black:format=color", l1, l2, l3);
-            if (e->ip[0] == 1) {
-                sa(f, ",format=rgb24,lutrgb=r='clip(val*0.860+9,0,255)':g='clip(val*0.696+74,0,255)':b='clip(val*0.685+83,0,255)'");
-                sa(f, ",format=rgba,geq=r='clip(r(X,Y)*(1-0.25*sin(2*PI*45*Y/%d+3))*(1-0.05*sin(2*PI*150*X/%d+1.5)),0,255)'"
-                      ":g='clip(g(X,Y)*(1-0.25*sin(2*PI*45*Y/%d+3))*(1-0.05*sin(2*PI*150*X/%d+1.5)),0,255)'"
-                      ":b='clip(b(X,Y)*(1-0.25*sin(2*PI*45*Y/%d+3))*(1-0.05*sin(2*PI*150*X/%d+1.5)),0,255)'"
-                      ":a='alpha(X,Y)'", h, w, h, w, h, w);
-            } else if (e->ip[0] == 2) {
-                sa(f, ",format=rgb24,lutrgb=r='clip(val*0.185+102,0,255)':g='clip(val*0.173+123,0,255)':b='clip(val*0.039+135,0,255)'");
-                sa(f, ",format=rgba,geq=r='clip(r(X,Y)*(1-0.50*sin(2*PI*45*Y/%d+3))*(1-0.05*sin(2*PI*150*X/%d+1.5)),0,255)'"
-                      ":g='clip(g(X,Y)*(1-0.50*sin(2*PI*45*Y/%d+3))*(1-0.05*sin(2*PI*150*X/%d+1.5)),0,255)'"
-                      ":b='clip(b(X,Y)*(1-0.50*sin(2*PI*45*Y/%d+3))*(1-0.05*sin(2*PI*150*X/%d+1.5)),0,255)'"
-                      ":a='alpha(X,Y)'", h, w, h, w, h, w);
-            }
             break;
         }
         case FXE_RIPPLE:
@@ -2906,7 +3954,7 @@ static void effects(Str *f, Project *P, Clip *c, int w, int h, const char *workd
             break;
         case FXE_PINCH:
             if (fabs(e->p[0]) <= 0.0001) break;
-            fx_geq_pinch(f, e);
+            fx_geq_pinch(f, e, w, h);
             break;
         case FXE_SPHERIZE:
             if (fabs(e->p[0]) <= 0.0001) break;
@@ -2965,13 +4013,20 @@ static void effects(Str *f, Project *P, Clip *c, int w, int h, const char *workd
             if (e->p[0] > 0) sa(f, ",unsharp=5:5:%.3f:5:5:0", e->p[0]);
             break;
         case FXE_UNSHARP: {
-            double a = fx_clamp(e->p[0], -2, 5);
-            int sz = (int)lround(e->p[1] * 100);   /* radius is a fraction of the picture */
-            if (sz < 3) sz = 3;
-            if (sz > 23) sz = 23;
-            if (!(sz & 1)) sz--;                   /* ffmpeg wants an odd size */
-            if (sz < 3) sz = 3;
-            sa(f, ",unsharp=%d:%d:%.4f:%d:%d:%.4f", sz, sz, a, sz, sz, a);
+            /* VEGAS Unsharp Mask (SandBox 0.2.6): Gaussian reach by its measured
+             * sigma, then the difference added where it clears the threshold. */
+            double a = fx_clamp(e->p[0], -10, 10), rad = fx_clamp(e->p[1], 0, 1);
+            double th = fx_clamp(e->p[2], 0, 1);
+            double reach = rad * fmax(w, h);
+            if (fabs(a) < 1e-9 || reach <= 1e-6 || th >= 0.998) break;
+            double sigma = fmax(0.6, (fabs(reach) + 1.5) / sqrt(2.0 * log(255.0)));
+            char u0[48], u1[48], u2[48];
+            fx_label(u0, sizeof u0, lbl, idx, "u0");
+            fx_label(u1, sizeof u1, lbl, idx, "u1");
+            fx_label(u2, sizeof u2, lbl, idx, "u2");
+            sa(f, ",format=yuva444p16le,split[%s][%s];[%s]gblur=sigma=%.6f[%s];"
+                  "[%s][%s]blend=all_expr='if(lte(abs(A+(A-B)*%.9g-B),%.9g),A,clip(A+(A-B)*%.9g,0,65535))':shortest=1",
+               u0, u1, u1, sigma, u2, u0, u2, a, th * 65535.0, a);
             break;
         }
         case FXE_CONV: {
@@ -3033,6 +4088,43 @@ static void effects(Str *f, Project *P, Clip *c, int w, int h, const char *workd
             break;
         }
         case FXE_FILM: {
+            if (e->ip[0]) {
+                double grain = fx_clamp(e->p[0], 0, 1), tint = fx_clamp(e->p[1], 0, 1);
+                double cols[3] = { fx_clamp(e->p[2], 0, 1), fx_clamp(e->p[3], 0, 1), fx_clamp(e->p[4], 0, 1) };
+                int gray = e->p[5] != 0;
+                double gain = 1.0;
+                double scale = gain * (1.0 - tint);
+                double weight = scale * grain;
+                double off[3];
+                for (int k = 0; k < 3; k++)
+                    off[k] = 255.0 * (gain * tint * cols[k] - scale * grain * 0.5);
+                sa(f, ",format=rgba");
+                if (gray) {
+                    const double a = 1.0 / 3.0;
+                    sa(f, ",colorchannelmixer=rr=%.9g:rg=%.9g:rb=%.9g:gr=%.9g:gg=%.9g:gb=%.9g:br=%.9g:bg=%.9g:bb=%.9g",
+                       a, a, a, a, a, a, a, a, a);
+                }
+                if (grain <= 1e-9) {
+                    sa(f, ",lutrgb=r='clip(val*%.12g+%.12g,0,255)':g='clip(val*%.12g+%.12g,0,255)'"
+                          ":b='clip(val*%.12g+%.12g,0,255)'",
+                       scale, off[0], scale, off[1], scale, off[2]);
+                    break;
+                }
+                char a[48], b[48];
+                fx_label(a, sizeof a, lbl, idx, "f2s");
+                fx_label(b, sizeof b, lbl, idx, "f2h");
+                sa(f, ",format=gbrap[%s];", a);
+                Str hx = {0};
+                film_hash_expr(&hx, tofs);
+                sa(f, "nullsrc=s=%dx%d:r=%g,format=gray,geq=lum='%s',format=gbrap[%s];",
+                   w, h, P->fps, hx.s, b);
+                sfree(&hx);
+                /* gbrap plane order: G, B, R, A */
+                sa(f, "[%s][%s]blend=c0_expr='A*%.12g+B*%.12g+%.6f':c1_expr='A*%.12g+B*%.12g+%.6f'"
+                      ":c2_expr='A*%.12g+B*%.12g+%.6f':c3_expr='A',format=rgba",
+                   a, b, scale, weight, off[1], scale, weight, off[2], scale, weight, off[0]);
+                break;
+            }
             int id = (int)e->p[0];
             if (id < 0 || id > 7) id = 0;
             const double *m = FILM_M[id];
@@ -3064,19 +4156,9 @@ static void effects(Str *f, Project *P, Clip *c, int w, int h, const char *workd
             sa(f, ",format=rgba[%s];[%s][%s]alphamerge", d, d, c);
             break;
         }
-        case FXE_NEWSPRINT: {
-            double ds = fx_clamp(e->p[0], 0.01, 1.0) * w;
-            if (ds < 2) ds = 2;
-            if (ds > 4096) ds = 4096;
-            double sigma = ds * 0.22;
-            if (sigma < 0.3) sigma = 0.3;
-            sa(f, ",format=rgba,split[%s][%s];[%s]alphaextract[%s];", l2, l3, l2, l4);
-            sa(f, "[%s]format=gray,gblur=sigma=%.4f,geq=lum='if(lt(0.5+0.5*sin(2*PI*X/%.6f)"
-                  "*sin(2*PI*Y/%.6f),(1-lum(X,Y)/255)*0.85),0,255)'[%s];",
-               l3, sigma, ds, ds, l3);
-            sa(f, "[%s]format=rgba[%s];[%s][%s]alphamerge", l3, l3, l3, l4);
+        case FXE_NEWSPRINT:
+            fx_geq_newsprint(f, e, w, h, lbl, idx);
             break;
-        }
         case FXE_LIGHTRAYS: {
             double sx = fx_clamp(e->p[0], 0, 1) * w;
             double sy = fx_clamp(1.0 - e->p[1], 0, 1) * h;
@@ -3228,48 +4310,12 @@ static void effects(Str *f, Project *P, Clip *c, int w, int h, const char *workd
                l4, l5, e->ip[0] ? "dilate" : "erode", l6, l6, l3);
             break;
         }
-        case FXE_BORDER: {
-            double size = fx_clamp(e->p[0], 0, 1);
-            if (size <= 1e-5) break;
-            double t = size * fmin(w, h) * 0.5;
-            double fe = e->ip[0] == 1 ? fmax(1, t * 0.5) : 1e-3;
-            double ang = e->p[1] * M_PI / 180.0;
-            Str mask = {0}, shade = {0};
-            sa(&mask, "max(0,min(1,(%.5f-min(X,min(Y,min(%d-X,%d-Y))))/%.5f))",
-               t, w - 1, h - 1, fe);
-            if (e->ip[0] == 0)
-                sa(&shade, "clip(0.55+0.45*(0.5+0.5*(%.6f*(2*X/%d-1)+%.6f*(2*Y/%d-1))),0,1)",
-                   cos(ang), w, sin(ang), h);
-            else
-                sa(&shade, "1");
-            sa(f, ",format=rgba,geq="
-                  "r='clip(r(X,Y)*(1-%s)+%.5f*(%s)*%s,0,255)':"
-                  "g='clip(g(X,Y)*(1-%s)+%.5f*(%s)*%s,0,255)':"
-                  "b='clip(b(X,Y)*(1-%s)+%.5f*(%s)*%s,0,255)':"
-                  "a='clip(alpha(X,Y)*(1-%s)+%.5f*%s,0,255)'",
-               mask.s, fx_clamp(e->p[2],0,1)*255, shade.s, mask.s,
-               mask.s, fx_clamp(e->p[3],0,1)*255, shade.s, mask.s,
-               mask.s, fx_clamp(e->p[4],0,1)*255, shade.s, mask.s,
-               mask.s, fx_clamp(e->p[5],0,1)*255, mask.s);
-            sfree(&mask); sfree(&shade);
+        case FXE_BORDER:
+            fx_geq_border(f, e, w, h);
             break;
-        }
         case FXE_BUMPMAP: {
-            double inten = fx_clamp(e->p[0], 0, 2);
-            if (inten <= 0) break;
-            double amb = fx_clamp(e->p[2], 0, 1);
-            double hgt = e->p[4] * 10.0 * (e->p[6] != 0 ? 1 : -1);
-            Str sh = {0};
-            sa(&sh, "clip(%.6f+%.6f*(0.55+%.6f*(((0.299*r(X-1,Y)+0.587*g(X-1,Y)+0.114*b(X-1,Y))"
-                    "-(0.299*r(X+1,Y)+0.587*g(X+1,Y)+0.114*b(X+1,Y)))*0.8"
-                    "+((0.299*r(X,Y-1)+0.587*g(X,Y-1)+0.114*b(X,Y-1))"
-                    "-(0.299*r(X,Y+1)+0.587*g(X,Y+1)+0.114*b(X,Y+1)))*0.5)),0,1.6)", amb, inten, hgt);
-            sa(f, ",format=rgba,geq="
-                  "r='clip(r(X,Y)*(%s),0,255)':"
-                  "g='clip(g(X,Y)*(%s),0,255)':"
-                  "b='clip(b(X,Y)*(%s),0,255)':a='alpha(X,Y)'",
-               sh.s, sh.s, sh.s);
-            sfree(&sh);
+            if (e->p[0] <= 0 && e->p[2] <= 0) break;
+            fx_geq_bump(f, e, w, h);
             break;
         }
         case FXE_SHADOW3D: {
@@ -3501,37 +4547,9 @@ static void effects(Str *f, Project *P, Clip *c, int w, int h, const char *workd
             sfree(&ex);
             break;
         }
-        case FXE_LENSFLARE: {
-            double inten = fx_clamp(e->p[7], 0, 1);
-            if (inten <= 0) break;
-            double lx = fx_clamp(e->p[3], 0, 1) * w;
-            double ly = fx_clamp((e->p[4] + 1.0) * 0.5, 0, 1) * h;
-            double sz = fmax(0.05, e->p[9]);
-            double sig = fmax(2.0, 0.035 * fmin(w, h) * sz);
-            double cx = w * 0.5, cy = h * 0.5;
-            Str fl = {0};
-            sa(&fl, "exp(-(pow(X-%.4f,2)+pow(Y-%.4f,2))/(2*%.4f*%.4f))", lx, ly, sig, sig);
-            sa(&fl, "+0.45*exp(-(pow(X-%.4f,2)+pow(Y-%.4f,2))/(2*%.4f*%.4f))", lx, ly, sig*3, sig*3);
-            sa(&fl, "+0.55*pow(max(0,cos(12*atan2(Y-%.4f,X-%.4f))),8)"
-                    "*exp(-sqrt(pow(X-%.4f,2)+pow(Y-%.4f,2))/(%.4f))", ly, lx, lx, ly, sig*4);
-            for (int g = 0; g < 3; g++) {
-                double t = 0.55 + g * 1.15 + e->p[10] * 0.4;
-                double gx = lx + (cx - lx) * t, gy = ly + (cy - ly) * t;
-                double gr = sig * (0.45 + g * 0.3);
-                sa(&fl, "+%.3f*exp(-(pow(X-%.4f,2)+pow(Y-%.4f,2))/(2*%.4f*%.4f))",
-                   0.28 / (g + 1), gx, gy, gr, gr);
-            }
-            double cr = fx_clamp(e->p[0], 0, 1) * inten * 255.0;
-            double cg = fx_clamp(e->p[1], 0, 1) * inten * 255.0;
-            double cb = fx_clamp(e->p[2], 0, 1) * inten * 255.0;
-            sa(f, ",format=rgba,geq="
-                  "r='clip(r(X,Y)+(%s)*%.4f,0,255)':"
-                  "g='clip(g(X,Y)+(%s)*%.4f,0,255)':"
-                  "b='clip(b(X,Y)+(%s)*%.4f,0,255)':a='alpha(X,Y)'",
-               fl.s, cr, fl.s, cg, fl.s, cb);
-            sfree(&fl);
+        case FXE_LENSFLARE:
+            fx_geq_lensflare(f, e, w, h);
             break;
-        }
         case FXE_FLIP:
             if ((int)e->p[0] & 1) sa(f, ",hflip");
             if ((int)e->p[0] & 2) sa(f, ",vflip");
@@ -5665,7 +6683,7 @@ typedef struct {
     double angle, cx, cy;
     float mtx[12];
     int nstops;
-    double stop_pos[8], stop_rgb[8][3], stop_a[8];
+    double stop_pos[9], stop_rgb[9][3], stop_a[9];
     int ncurve[4], curve_hok[4];
     float curve_x[4][16], curve_y[4][16];
     float curve_ix[4][16], curve_iy[4][16], curve_ox[4][16], curve_oy[4][16];
@@ -6127,7 +7145,7 @@ static void ofx_effect(VFx *v, const char *id, const char *preset, const OfxPara
     if (ci_contains(id, ":newsprint")) {
         v->type = FXE_NEWSPRINT;
         v->ip[0] = (int)ofx_get(ps, np, "Type", 1);
-        v->prm[0] = ofx_get(ps, np, "DotSize", 0.12);
+        v->prm[0] = ofx_get(ps, np, "DotSize", 0.25);
         return;
     }
     if (ci_contains(id, ":glow")) {
@@ -6152,7 +7170,15 @@ static void ofx_effect(VFx *v, const char *id, const char *preset, const OfxPara
     if (ci_contains(id, ":tvsimulator")) {
         v->type = FXE_TV;
         v->ip[0] = 0;
-        v->prm[3] = ofx_get(ps, np, "LineSync", 0);
+        double dz = fx_clamp(ofx_get(ps, np, "DetailZoom", 0.2), 0, 1);
+        v->prm[0] = 1.0 + 3.0 * dz;
+        v->prm[1] = fx_clamp(ofx_get(ps, np, "ApertureGrill", 0.32), 0, 1);
+        v->prm[2] = fx_clamp(ofx_get(ps, np, "Interlacing", 0.66), 0, 1);
+        v->prm[3] = fx_clamp(ofx_get(ps, np, "LineSync", 1), 0, 1);
+        v->prm[4] = fx_clamp(ofx_get(ps, np, "VerticalSync", 1), 0, 1);
+        v->prm[5] = fx_clamp(ofx_get(ps, np, "ScanPhasing", 0.15), 0, 1);
+        v->prm[6] = fx_clamp(ofx_get(ps, np, "Phosphorescence", 0.5), 0, 1);
+        v->prm[7] = fx_clamp(ofx_get(ps, np, "Static", 0), 0, 1);
         return;
     }
     if (ci_contains(id, ":addnoise")) {
@@ -6466,6 +7492,7 @@ static void ofx_effect(VFx *v, const char *id, const char *preset, const OfxPara
     } else if (ci_contains(id, "genarts.sapphire.stylize.s_tvdamage") ||
                ci_contains(id, "genarts.sapphire.stylize.s_psykostripes")) {
         v->type = FXE_TV;
+        for (int k = 0; k < 8; k++) v->prm[k] = TV_DEFAULT[k];
     } else if (ci_contains(id, "genarts.sapphire.stylize.s_technicolor")) {
         v->type = FXE_SEPIA; v->amount = 1;
     } else if (ci_contains(id, "genarts.sapphire.blursharpen.s_blurmotion")) {
@@ -6502,6 +7529,7 @@ static void ofx_effect(VFx *v, const char *id, const char *preset, const OfxPara
     } else if (ci_contains(id, "redgiantsoftware.universe_stylize_vhs") ||
                ci_contains(id, "redgiantsoftware.universe_stylize_glitch")) {
         v->type = FXE_TV;
+        for (int k = 0; k < 8; k++) v->prm[k] = TV_DEFAULT[k];
     } else if (ci_contains(id, "redgiantsoftware.universe_stylize_retrograde")) {
         v->type = FXE_FILM; v->prm[0] = 3;
     } else if (ci_contains(id, "redgiantsoftware.universe_stylize_carousel")) {
@@ -6511,6 +7539,7 @@ static void ofx_effect(VFx *v, const char *id, const char *preset, const OfxPara
         for (int i = 0; i < 12; i++) v->mtx[i] = i % 5 == 0 ? 1.0f : 0.0f;
     } else if (ci_contains(id, "fxhome.hitfilm.tvdmage") || ci_contains(id, "fxhome.hitfilm.tvdamage")) {
         v->type = FXE_TV;
+        for (int k = 0; k < 8; k++) v->prm[k] = TV_DEFAULT[k];
     } else if (ci_contains(id, "newblue.stripple")) {
         v->type = FXE_RIPPLE;
         v->orig_type = FXE_RIPPLE;
@@ -6655,7 +7684,7 @@ static void parse_vfx_one(const uint8_t *b, size_t bl, VFx *v)
             v->type = FXE_UNSHARP;
             v->prm[0] = 0.1;
             v->prm[1] = 0.025;
-            v->prm[2] = 4.0;
+            v->prm[2] = 0.0;
         } else if (!strcmp(plug, FX_FLARE_OLD) || !strcmp(plug, FX_STARBURST_OLD)) {
             v->type = FXE_LENSFLARE;
             double *q = v->prm;
@@ -6696,16 +7725,37 @@ static void parse_vfx_one(const uint8_t *b, size_t bl, VFx *v)
                 v->type = FXE_FLIP; v->prm[0] = 1;
             }
         } else if (!strcmp(plug, FX_FILM)) {
-            /* Sony Film Effects: the preset is the look; the stored numbers are a mix of
-             * generated grain/scratch seeds, so use preset-fitted colour and texture. */
+            size_t dpl; const uint8_t *dpp = dxt_params(b, bl, &dpl);
             v->type = FXE_FILM;
-            v->prm[0] = ci_contains(preset, "circa 1980") ? 3 :
-                        ci_contains(preset, "circa 1908") ? 2 :
-                        ci_contains(preset, "low quality") ? 1 : 0;
+            if (dpp && dpl >= 48) {
+                /* VEGAS's Film Effects record: Grain, grayscale flag, Tint, blue/green/red. */
+                double grain = rdd(dpp), tint = rdd(dpp + 16);
+                double bb = rdd(dpp + 24), gg = rdd(dpp + 32), rr = rdd(dpp + 40);
+                v->ip[0] = 1;
+                v->prm[0] = grain >= 0 && grain <= 1 ? grain : 0.15;
+                v->prm[1] = tint >= 0 && tint <= 1 ? tint : 0.35;
+                v->prm[2] = rr >= 0 && rr <= 1 ? rr : 0.352941;
+                v->prm[3] = gg >= 0 && gg <= 1 ? gg : 0.717647;
+                v->prm[4] = bb >= 0 && bb <= 1 ? bb : 0.74902;
+                v->prm[5] = rd32(dpp + 8) != 0;
+            } else {
+                v->ip[0] = 0;
+                v->prm[0] = ci_contains(preset, "circa 1980") ? 3 :
+                            ci_contains(preset, "circa 1908") ? 2 :
+                            ci_contains(preset, "low quality") ? 1 : 0;
+            }
         } else if (!strcmp(plug, FX_NEWSPRINT_DXT)) {
             v->type = FXE_NEWSPRINT;
-            v->ip[0] = ci_contains(preset, "offset") ? 2 : ci_contains(preset, "color") ? 0 : 1;
-            v->prm[0] = ci_contains(preset, "zoom") ? 0.62 : 0.12;
+            size_t npl; const uint8_t *npp = dxt_params(b, bl, &npl);
+            if (npp && npl >= 16) {
+                double sz = rdd(npp);
+                /* The stored type 0 is the one VEGAS reports as Monochrome; SandBox maps others to it too. */
+                v->ip[0] = 1;
+                v->prm[0] = sz >= 0 && sz <= 1 ? sz : 0.12;
+            } else {
+                v->ip[0] = ci_contains(preset, "offset") ? 2 : ci_contains(preset, "color") ? 0 : 1;
+                v->prm[0] = ci_contains(preset, "zoom") ? 0.62 : 0.12;
+            }
         } else if (!strcmp(plug, FX_BORDER_DXT)) {
             v->type = FXE_BORDER;
             double *q = v->prm;
@@ -6737,6 +7787,15 @@ static void parse_vfx_one(const uint8_t *b, size_t bl, VFx *v)
             else if (ci_contains(preset, "bright yellow")) { q[2] = 1; q[3] = 1; q[4] = 0; q[5] = 0.8; q[7] = 1; q[8] = q[9] = 0.12; q[10] = 0.3; q[11] = 0.08; }
             else if (ci_contains(preset, "spotlight")) { q[5] = 0.6; q[6] = 0.6; q[7] = 1; q[8] = q[9] = 0.2; }
             else if (ci_contains(preset, "red")) { q[2] = 1; q[3] = 0.15; q[4] = 0; }
+            size_t lpl; const uint8_t *lpp = dxt_params(b, bl, &lpl);
+            if (lpp && lpl >= 104) {
+                q[0] = rdd(lpp); q[1] = rdd(lpp + 8);
+                q[5] = rdd(lpp + 16); q[6] = rdd(lpp + 24);
+                q[7] = rd32(lpp + 32) != 0;
+                q[8] = rdd(lpp + 40); q[9] = rdd(lpp + 48); q[10] = rdd(lpp + 56);
+                q[2] = rdd(lpp + 64); q[3] = rdd(lpp + 72); q[4] = rdd(lpp + 80);
+                q[11] = rdd(lpp + 88); q[12] = rdd(lpp + 96);
+            }
         } else if (!strcmp(plug, FX_SECCC_DXT)) {
             size_t pl;
             const uint8_t *pp = dxt_params(b, bl, &pl);
@@ -7007,7 +8066,8 @@ static void parse_vfx_one(const uint8_t *b, size_t bl, VFx *v)
                 if (a >= -10 && a <= 10 && fabs(cx) < 100 && fabs(cy) < 100 && fabs(sx) < 100 && fabs(sy) < 100) {
                     v->orig_type = VFX_PINCH;
                     v->type = a == 0 ? VFX_NOOP : VFX_PINCH;
-                    v->prm[0] = a; v->prm[1] = 0.5 + 0.5 * cx; v->prm[2] = 0.5 - 0.5 * cy;
+                    v->prm[0] = a;
+                    v->prm[1] = 0.5 + cx; v->prm[2] = 0.5 + cy;
                     v->prm[3] = sx; v->prm[4] = sy;
                 }
             }
@@ -7037,7 +8097,7 @@ static void parse_vfx_one(const uint8_t *b, size_t bl, VFx *v)
             size_t pl;
             const uint8_t *pp = dxt_params(b, bl, &pl);
             uint32_t ns = pp && pl >= 0x10 ? rd32(pp + 0x0c) : 0;
-            if (ns >= 1 && ns <= 8 && 0x10 + (size_t)ns * 0x20 <= pl) {
+            if (ns >= 1 && ns <= 9 && 0x10 + (size_t)ns * 0x20 <= pl) {
                 v->type = VFX_GRADIENT;
                 double amt = rdd(pp);
                 v->amount = amt >= 0 && amt <= 1 ? amt : 1.0;
@@ -7064,7 +8124,7 @@ static void parse_vfx_one(const uint8_t *b, size_t bl, VFx *v)
             v->type = FXE_TV;
             size_t pl;
             const uint8_t *pp = dxt_params(b, bl, &pl);
-            v->prm[0] = 1;
+            for (int i = 0; i < 8; i++) v->prm[i] = TV_DEFAULT[i];
             if (pp && pl >= 64) for (int i = 0; i < 8; i++) v->prm[i] = rdd(pp + i * 8);
         } else if (ci_contains(preset, "flip") || strstr(preset, "Flip")) {
             v->type = FXE_FLIP;
@@ -8161,7 +9221,11 @@ static void emit_vfx(Str *b, const VFx *v)
     case FXE_TIMECODE:
         sa(b, " fx=\"timecode:%d,%d,%d,%.9g,%.9g\"", v->ip[0], v->ip[1], v->ip[2], v->prm[0], v->prm[1]);
         break;
-    case FXE_FILM: sa(b, " fx=\"film:%d\"", (int)v->prm[0]); break;
+    case FXE_FILM:
+        if (v->ip[0]) sa(b, " fx=\"film2:%.9g,%.9g,%.9g,%.9g,%.9g,%d\"",
+                          v->prm[0], v->prm[1], v->prm[2], v->prm[3], v->prm[4], v->prm[5] != 0);
+        else sa(b, " fx=\"film:%d\"", (int)v->prm[0]);
+        break;
     case FXE_NEWSPRINT:
         sa(b, " fx=\"newspaper:%d,%.9g\"", v->ip[0], v->prm[0]);
         break;
@@ -9236,7 +10300,8 @@ static void usage(void)
          "                CURVE: linear (default audio) fast slow smooth (default video) sharp\n"
          "  shadow=DX,DY[,BLUR[,OPACITY]]  drop shadow (pixels; default 8,8,6,0.6; shadow=1 = default)\n"
          "  tv=1 / wavev=1  TV / VHS wobble          invlum=1  invert brightness only\n"
-         "  fx=\"tv:...,LINE_SYNC\"  fourth TV value: 0 = full line sync, 1 = clean\n"
+         "  fx=\"tv:ZOOM,GRILL,INTERLACE,LINESYNC,VSYNC,SCAN,GLOW,STATIC\"  Vegas TV Simulator\n"
+         "        ZOOM is stored 1..4; the rest are 0..1; tvlook/badsync are aliases\n"
          "  punch=A       0..2 contrast+colour boost  chmix=9 weights  channel mixer\n"
          "  fx=\"NAME[:numbers]\"  any Vegas effect, repeatable and applied in order:\n"
          "    invert=A gray=A hsl=H,S,L sepia=A or sepia=STRENGTH,FALLOFF,R,G,B\n"
@@ -9245,7 +10310,8 @@ static void usage(void)
          "    linearblur=ANGLE,AMOUNT radialblur=AMOUNT,CX,CY gblur=H,V threshold=T\n"
          "    curves=COUNTS,HOK,x,y,inX,inY,outX,outY,...  (VEGAS Color Curves; usually imported)\n"
          "    seccc=ROT,SAT,GAMMA,GAIN,OFFSET,LO,HI,SMOOTH,HUEC,HUEW,HUES\n"
-         "    newspaper=TYPE,DOTSIZE  lightrays=X,Y,R,G,B,SENS,STRENGTH,BOUND,RX,RY,FEATHER,BLEND,NOISE\n"
+         "    newspaper=TYPE,DOTSIZE  film2=GRAIN,TINT,R,G,B,GRAY  (dotsize 0..1)\n"
+         "    lightrays=X,Y,R,G,B,SENS,STRENGTH,BOUND,RX,RY,FEATHER,BLEND,NOISE\n"
          "    border=TYPE,SIZE,ANGLE,R,G,B,A  bumpmap=TYPE,INTENSITY,FOCUS,AMBIENCE,SHINE,HEIGHT,CHANNEL,WHITEHIGH,SX,SY,SZ,DX,DY\n"
          "    lensflare=R,G,B,X,Y,LENSTYPE,TINT,INTENSITY,BLEND,SIZE,PERSPECTIVE\n"
          "    glow=RADIUS,INTENSITY,THRESHOLD,R,G,B,SAT,HUE,VIGNETTE,MONOCHROME\n"
