@@ -211,7 +211,7 @@ enum {
     FXE_INVLUM, FXE_PUNCH, FXE_TIMECODE, FXE_FILM, FXE_CURVES,
     FXE_NEWSPRINT, FXE_LIGHTRAYS, FXE_BORDER, FXE_BUMPMAP, FXE_LENSFLARE, FXE_GLOW,
     FXE_ECHO, FXE_SHAKE, FXE_VIGNETTE, FXE_CROP,
-    FXE_LEVELS, FXE_CHROMAKEY,
+    FXE_LEVELS, FXE_CHROMAKEY, FXE_VBAL, FXE_VSAT,
     FXE_GHOST, FXE_LINEDRAW, FXE_GLOWPRO, FXE_WIGGLE, FXE_FISHEYE, FXE_DUOCHROME,
     FXE_SHADOW3D,
     /* legacy tved effects, kept so older projects and the short text options still work */
@@ -241,6 +241,25 @@ typedef struct {
 } Fx;
 
 static const double TV_DEFAULT[8] = { 1.6, 0.32, 0.66, 1.0, 1.0, 0.15, 0.5, 0.0 };
+static double fx_corr_power(double gamma);
+
+/* Convert the legacy 11-value Color Corrector (Secondary) layout
+ * (RotateHue, Saturation, Gamma, Gain, Offset, LumaLow, LumaHigh, LumaSmooth,
+ *  HueCenter, HueWidth, HueSmooth) to the 23-value measured layout. */
+static void fx_sec_old_to_new(double *q, const double old[11])
+{
+    double o0 = old[0], o1 = old[1], o2 = old[2], o3 = old[3], o4 = old[4];
+    double o5 = old[5], o6 = old[6], o7 = old[7], o8 = old[8], o9 = old[9], o10 = old[10];
+    if (o9 >= 360) o9 = 360;
+    for (int k = 0; k < 23; k++) q[k] = 0;
+    q[0] = 1; q[1] = o5 / 255.0; q[2] = o6 / 255.0; q[3] = o7 / 255.0;
+    q[4] = 1; q[5] = 0; q[6] = 162.0 / 255.0; q[7] = 0;
+    q[8] = 1; q[9] = o8; q[10] = o9 / 2.0; q[11] = o10;
+    q[12] = 0; q[13] = 0;
+    double ang = o0 * M_PI / 180.0;
+    q[14] = cos(ang); q[15] = sin(ang); q[16] = 0; q[17] = 0;
+    q[18] = fmax(0, o1); q[19] = fx_corr_power(o2); q[20] = o3; q[21] = o4 / 255.0; q[22] = 1;
+}
 
 typedef struct {
     int kind, line, track;
@@ -561,6 +580,7 @@ static int fx_parse(Project *P, int ln, Clip *c, const char *s)
     }
     else if (!strcmp(n, "bricon") || !strcmp(n, "brightnesscontrast") || !strcmp(n, "brightnessandcontrast")) {
         f->type = FXE_BRICON; q[0] = nv > 0 ? q[0] : 0; q[1] = nv > 1 ? q[1] : 0;
+        q[2] = nv > 2 ? q[2] : 0.5;
     }
     else if (!strcmp(n, "matrix") || !strcmp(n, "chmix") || !strcmp(n, "channelblend")) {
         f->type = FXE_MATRIX;
@@ -575,7 +595,12 @@ static int fx_parse(Project *P, int ln, Clip *c, const char *s)
     }
     else if (!strcmp(n, "lab") || !strcmp(n, "labadjust")) {
         f->type = FXE_LAB; q[0] = nv > 0 ? q[0] : 1; q[1] = nv > 1 ? q[1] : 0; q[2] = nv > 2 ? q[2] : 0;
-        f->ip[0] = nv > 3 && q[3] != 0; f->ip[1] = nv > 4 && q[4] != 0;
+        f->ip[0] = nv > 3 && q[3] != 0;
+        q[4] = nv > 4 ? fx_clamp(q[4], 0, 1) : 0;
+    }
+    else if (!strcmp(n, "vcc")) {
+        f->type = FXE_COLORCORR; f->ip[0] = 1;
+        for (int k = 0; k < 10; k++) q[k] = nv > k ? q[k] : (k == 6 ? 1 : k == 7 ? 1 : k == 8 ? 1 : 0);
     }
     else if (!strcmp(n, "colorcorrector") || !strcmp(n, "cc")) {
         f->type = FXE_COLORCORR;
@@ -635,6 +660,8 @@ static int fx_parse(Project *P, int ln, Clip *c, const char *s)
     }
     else if (!strcmp(n, "threshold")) {
         f->type = FXE_THRESHOLD; q[0] = nv > 0 ? q[0] : 0.5;
+        /* Legacy 8-bit VEGAS projects (before Pro 18) compare in 16-235 video levels. */
+        if (nv > 1 && q[1] != 0) q[0] = (q[0] * 255.0 - 16.0) / 219.0;
     }
     else if (!strcmp(n, "curves") || !strcmp(n, "colorcurves")) {
         f->type = FXE_CURVES;
@@ -730,13 +757,22 @@ static int fx_parse(Project *P, int ln, Clip *c, const char *s)
         q[5] = nv > 5 ? q[5] : 0;
         q[6] = nv > 6 ? fx_clamp(q[6], 0, 1) : 1;
     }
+    else if (!strcmp(n, "vbal")) {
+        f->type = FXE_VBAL;
+        for (int k = 0; k < 4; k++) q[k] = nv > k ? q[k] : (k == 3 ? 1 : 0);
+        q[3] = (int)fx_clamp(q[3], 0, 2);
+    }
+    else if (!strcmp(n, "vsat")) {
+        f->type = FXE_VSAT;
+        double d[5] = {0, 0.5, 0.25, 0, 0};
+        for (int k = 0; k < 5; k++) q[k] = nv > k ? q[k] : d[k];
+        q[2] = fmax(1e-6, q[2]);
+    }
     else if (!strcmp(n, "levels")) {
         f->type = FXE_LEVELS;
-        f->ip[0] = nv > 0 ? (int)fx_clamp(q[0], 0, 3) : 0;
+        f->ip[0] = nv > 0 ? (int)fx_clamp(q[0], 0, 4) : 0;
         double d[5] = { 0, 1, 0, 1, 1 };
         for (int k = 0; k < 5; k++) q[k] = nv > k + 1 ? q[k + 1] : d[k];
-        if (q[1] - q[0] < 1e-5) q[1] = q[0] + 1e-5;
-        if (q[4] < 0.01) q[4] = 0.01;
     }
     else if (!strcmp(n, "chromakey") || !strcmp(n, "chromakeyer")) {
         f->type = FXE_CHROMAKEY;
@@ -793,8 +829,14 @@ static int fx_parse(Project *P, int ln, Clip *c, const char *s)
     }
     else if (!strcmp(n, "seccc") || !strcmp(n, "colorcorrectorsecondary") || !strcmp(n, "secondary")) {
         f->type = FXE_SECCC;
-        for (int k = 0; k < 11; k++) q[k] = k < nv ? q[k] : k == 1 ? 1 : k == 2 ? 1 : k == 3 ? 1 : k == 6 ? 255 : k == 8 ? 180 : k == 9 ? 360 : 0;
-        if (q[9] >= 360) q[9] = 1000;
+        if (nv > 11) {
+            static const double d[23] = {1,0,1,0, 1,0,162.0/255,0, 1,180,180,0, 0,0, 1,0, 0,0, 1,1,1,0,1};
+            for (int k = 0; k < 23; k++) q[k] = nv > k ? q[k] : d[k];
+        } else {
+            double old[11] = {0,1,1,1,0, 0,255,0, 180,360,0};
+            for (int k = 0; k < 11; k++) if (nv > k) old[k] = q[k];
+            fx_sec_old_to_new(q, old);
+        }
     }
     else if (!strcmp(n, "deform")) {
         f->type = FXE_DEFORM; if (nv < 14) { perr(P, ln, "fx=deform needs 14 values"); c->nfx--; return 0; }
@@ -1116,11 +1158,16 @@ static void parse_clip(Project *P, int ln, char **t, int n)
         }
         else if (!strcmp(k, "bright")) {
             applies = kind == K_VIDEO; ok = parse_num(v, &c.bright) && c.bright >= -1 && c.bright <= 1;
-            if (ok) { Fx *f = fx_new(&c); f->type = FXE_BRICON; f->p[0] = c.bright; f->p[1] = 0; }
+            if (ok) { Fx *f = fx_new(&c); f->type = FXE_BRICON; f->p[0] = c.bright; f->p[1] = 0; f->p[2] = 0.5; }
         }
         else if (!strcmp(k, "contrast")) {
             applies = kind == K_VIDEO; ok = parse_num(v, &c.contrast) && c.contrast >= -10 && c.contrast <= 10;
-            if (ok) { Fx *f = fx_new(&c); f->type = FXE_BRICON; f->p[0] = 0; f->p[1] = c.contrast - 1; }
+            if (ok) {
+                Fx *f = fx_new(&c); f->type = FXE_BRICON; f->p[0] = 0;
+                double m = c.contrast;
+                f->p[1] = m <= 1 ? m - 1 : 1 - 1 / m;
+                f->p[2] = 0.5;
+            }
         }
         else if (!strcmp(k, "invert")) {
             applies = kind == K_VIDEO; ok = parse_num(v, &d) && d >= 0 && d <= 1; c.invert = d != 0;
@@ -1250,6 +1297,7 @@ static void parse_clip(Project *P, int ln, char **t, int n)
                  !strcmp(k, "seccc") || !strcmp(k, "colorcorrectorsecondary") ||
                  !strcmp(k, "cc") || !strcmp(k, "colorcorrector") ||
                  !strcmp(k, "cbalance") || !strcmp(k, "colorbalance") ||
+                 !strcmp(k, "vcc") || !strcmp(k, "vbal") || !strcmp(k, "vsat") ||
                  !strcmp(k, "threshold") || !strcmp(k, "linearblur") || !strcmp(k, "radialblur") ||
                  !strcmp(k, "gblur") || !strcmp(k, "gaussianblur") ||
                  !strcmp(k, "vswirl") || !strcmp(k, "vwave") || !strcmp(k, "deform") ||
@@ -2046,9 +2094,22 @@ static int ci_contains(const char *h, const char *n)
     return 0;
 }
 
+static int ofx_name_normeq(const char *a, const char *b)
+{
+    for (;;) {
+        while (*a && !isalnum((unsigned char)*a)) a++;
+        while (*b && !isalnum((unsigned char)*b)) b++;
+        if (!*a || !*b) return !*a && !*b;
+        if (tolower((unsigned char)*a) != tolower((unsigned char)*b)) return 0;
+        a++; b++;
+    }
+}
+
 static const OfxParam *ofx_find(const OfxParam *ps, int n, const char *name)
 {
-    for (int i = 0; i < n; i++) if (!strcmp(ps[i].name, name) || ci_contains(ps[i].name, name)) return &ps[i];
+    for (int i = 0; i < n; i++) if (!strcmp(ps[i].name, name)) return &ps[i];
+    for (int i = 0; i < n; i++) if (ofx_name_normeq(ps[i].name, name)) return &ps[i];
+    for (int i = 0; i < n; i++) if (ci_contains(ps[i].name, name)) return &ps[i];
     return NULL;
 }
 
@@ -2089,14 +2150,26 @@ static size_t b64_decode(const char *s, uint8_t *out, size_t cap)
 /* ---- effect chain: point effects (colour) are folded into 3D LUTs, spatial ones become ffmpeg
  * filters or small precomputed remap masks. The formulas are VegPlayer's (fitted to VEGAS). */
 
+static double fx_bricon_slope(const Fx *f)
+{
+    double co = f->p[1];
+    return co <= 0 ? 1 + co : 1.0 / fmax(1e-4, 1 - co);
+}
+
 static int fx_is_point(const Fx *f)
 {
     switch (f->type) {
-    case FXE_INVERT: case FXE_GRAY: case FXE_HSL: case FXE_SEPIA: case FXE_BRICON:
+    case FXE_INVERT: case FXE_GRAY: case FXE_HSL: case FXE_SEPIA:
     case FXE_MATRIX: return f->ip[3] == 0;
+    case FXE_BRICON: return fabs(fx_bricon_slope(f)) <= 4.0;
     case FXE_LAB: case FXE_COLORCORR: case FXE_GRADIENT:
-    case FXE_THRESHOLD: case FXE_SECCC: case FXE_CURVES: case FXE_LEVELS:
+    case FXE_CURVES: case FXE_LEVELS:
+    case FXE_VBAL: case FXE_VSAT:
         return 1;
+    case FXE_SECCC:
+        return f->p[22] >= 1.0 - 1e-12 || f->p[13] > 0.5;
+    case FXE_THRESHOLD:
+        return 0;
     default: return 0;
     }
 }
@@ -2108,31 +2181,80 @@ static void fx_clamp3(double c[3])
 
 static void fx_hsl_to_rgb(double h, double s, double l, double c[3])
 {
-    if (s < 1e-9) { c[0] = c[1] = c[2] = l; return; }
     double q = l < 0.5 ? l * (1 + s) : l + s - l * s;
     double p = 2 * l - q;
     double t[3] = { h + 1.0 / 3.0, h, h - 1.0 / 3.0 };
     for (int i = 0; i < 3; i++) {
-        if (t[i] < 0) t[i] += 1;
-        if (t[i] > 1) t[i] -= 1;
-        if (t[i] < 1.0 / 6.0) c[i] = p + (q - p) * 6 * t[i];
-        else if (t[i] < 0.5) c[i] = q;
-        else if (t[i] < 2.0 / 3.0) c[i] = p + (q - p) * (2.0 / 3.0 - t[i]) * 6;
+        double x = t[i] - floor(t[i]);
+        if (x < 1.0 / 6.0) c[i] = p + (q - p) * 6 * x;
+        else if (x < 0.5) c[i] = q;
+        else if (x < 2.0 / 3.0) c[i] = p + (q - p) * (2.0 / 3.0 - x) * 6;
         else c[i] = p;
     }
 }
 
-static void fx_rgb_to_hsl(const double c[3], double *h, double *s, double *l)
+static void fx_rgb_to_hsl(const double cin[3], double *h, double *s, double *l)
 {
+    double c[3] = { fx_clamp(cin[0], 0, 1), fx_clamp(cin[1], 0, 1), fx_clamp(cin[2], 0, 1) };
     double mx = fmax(c[0], fmax(c[1], c[2])), mn = fmin(c[0], fmin(c[1], c[2]));
     *l = (mx + mn) / 2;
-    if (mx - mn < 1e-12) { *h = *s = 0; return; }
     double d = mx - mn;
-    *s = *l > 0.5 ? d / (2 - mx - mn) : d / (mx + mn);
-    if (mx == c[0]) *h = (c[1] - c[2]) / d + (c[1] < c[2] ? 6 : 0);
-    else if (mx == c[1]) *h = (c[2] - c[0]) / d + 2;
-    else *h = (c[0] - c[1]) / d + 4;
-    *h /= 6;
+    if (d <= 1e-7) { *h = *s = 0; return; }
+    *s = *l <= 0.5 ? d / (mx + mn) : d / (2 - mx - mn);
+    double hh;
+    if (mx == c[0]) hh = fmod((c[1] - c[2]) / d, 6.0);
+    else if (mx == c[1]) hh = (c[2] - c[0]) / d + 2;
+    else hh = (c[0] - c[1]) / d + 4;
+    if (hh < 0) hh += 6;
+    *h = hh / 6;
+}
+
+static double fx_corr_power(double gamma)
+{
+    return gamma < 1 ? 1 + 1.663 * (1 - fmax(0.01, gamma)) : fmax(0.01, 1 - 0.7262 * (gamma - 1));
+}
+
+static double fx_corr_gamma(double y, double power)
+{
+    if (power == 1) return y;
+    double base = y < 0.018 ? 4.5 * fmax(0, y) : 1.099 * pow(y, 0.45) - 0.099;
+    double v = pow(base, power);
+    return v < 0.081 ? v / 4.5 : pow((v + 0.099) / 1.099, 1.0 / 0.45);
+}
+
+static void fx_wheel_weights(double y, double k[3])
+{
+    double t = fx_clamp(y, 0, 1);
+    k[0] = pow(2.0, -(t * 3) * (t * 3));
+    k[1] = pow(2.0, -((t - 0.5) * 5) * ((t - 0.5) * 5));
+    k[2] = pow(2.0, -((t - 1) * 3) * ((t - 1) * 3));
+}
+
+static void fx_levels_gamma(double gamma, double out[4])
+{
+    double g = fx_clamp(gamma, 0.45, 5);
+    if (fabs(g - 1) < 1e-6) { out[0] = 1; out[1] = 2; out[2] = 0; out[3] = 1; return; }
+    double reach = 0.0381838 * pow(g, -0.941805);
+    double slope = pow(g, 1.88361);
+    double p = 1.0 / g;
+    if (g > 1) {
+        double tp = pow(reach, p);
+        out[0] = slope; out[1] = reach; out[2] = (slope * reach - tp) / (tp - 1); out[3] = p;
+    } else {
+        double st = pow(slope * reach, g);
+        out[0] = slope; out[1] = reach; out[2] = (reach - st) / (st - 1); out[3] = p;
+    }
+}
+
+static double fx_levels_curve(double t, const double gp[4])
+{
+    if (t < gp[1]) return gp[0] * t;
+    return gp[3] < 1 ? (1 + gp[2]) * pow(t, gp[3]) - gp[2] : pow((t + gp[2]) / (1 + gp[2]), gp[3]);
+}
+
+static double fx_tone_curve(int type, double i)
+{
+    return type == 0 ? i * (2 - i) : type == 1 ? 4 * i * (1 - i) : type == 2 ? 1 - i * i : 1;
 }
 
 static double fx_smoothstep(double a, double b, double x)
@@ -2277,21 +2399,20 @@ static void fx_point(const Fx *f, double c[3])
     double *p = (double *)f->p;
     switch (f->type) {
     case FXE_INVERT: {
-        double a = p[0];
-        for (int i = 0; i < 3; i++) c[i] = a + (1 - 2 * a) * c[i];
+        double a = fx_clamp(p[0], 0, 1);
+        for (int i = 0; i < 3; i++) c[i] = fx_clamp(c[i] + (1 - 2 * c[i]) * a, 0, 1);
         break;
     }
     case FXE_GRAY: {
-        double a = p[0], l = 0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2];
-        for (int i = 0; i < 3; i++) c[i] = a * l + (1 - a) * c[i];
+        double a = fx_clamp(p[0], 0, 1), g = (c[0] + c[1] + c[2]) / 3.0;
+        for (int i = 0; i < 3; i++) c[i] = c[i] + (g - c[i]) * a;
         break;
     }
     case FXE_HSL: {
         double h, s, l;
         fx_rgb_to_hsl(c, &h, &s, &l);
-        h += p[0]; s = fx_clamp(s * p[1], 0, 1); l = fx_clamp(l * p[2], 0, 1);
-        h -= floor(h);
-        fx_hsl_to_rgb(h, s, l, c);
+        double hh = h + p[0]; hh -= floor(hh);
+        fx_hsl_to_rgb(hh, s * p[1], fx_clamp(l * p[2], 0, 1), c);
         break;
     }
     case FXE_SEPIA:
@@ -2313,49 +2434,67 @@ static void fx_point(const Fx *f, double c[3])
         }
         break;
     case FXE_BRICON: {
-        double k = 1 + p[1], b = 0.5 - 0.5 * k + p[0];
+        double center = p[2];
+        double k = fx_bricon_slope(f);
+        double b = center + (p[0] - center) * k;
         for (int i = 0; i < 3; i++) c[i] = c[i] * k + b;
         break;
     }
-    case FXE_MATRIX:
-    case FXE_COLORCORR: {
+    case FXE_MATRIX: {
         double in[4] = { c[0], c[1], c[2], 1 };
         for (int i = 0; i < 3; i++)
             c[i] = f->mtx[i * 4] * in[0] + f->mtx[i * 4 + 1] * in[1] + f->mtx[i * 4 + 2] * in[2] + f->mtx[i * 4 + 3] * in[3];
         break;
     }
+    case FXE_COLORCORR: {
+        if (f->ip[0]) {
+            double y = 0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2];
+            double u = 0.492111 * (c[2] - y), v = 0.877283 * (c[0] - y);
+            double k[3];
+            fx_wheel_weights(y, k);
+            double U = (u + k[0] * p[0] + k[1] * p[2] + k[2] * p[4]) * p[6];
+            double V = (v + k[0] * p[1] + k[1] * p[3] + k[2] * p[5]) * p[6];
+            double Y = p[8] * fx_corr_gamma(y, p[7]) + p[9];
+            double b = Y + U / 0.492111;
+            double r = Y + V / 0.877283;
+            double g = (Y - 0.299 * r - 0.114 * b) / 0.587;
+            c[0] = r; c[1] = g; c[2] = b;
+        } else {
+            double in[4] = { c[0], c[1], c[2], 1 };
+            for (int i = 0; i < 3; i++)
+                c[i] = f->mtx[i * 4] * in[0] + f->mtx[i * 4 + 1] * in[1] + f->mtx[i * 4 + 2] * in[2] + f->mtx[i * 4 + 3] * in[3];
+        }
+        break;
+    }
     case FXE_LAB: {
-        /* Vegas LAB Adjust, in real CIELAB (D65), not the YCbCr approximation. */
         double lin[3];
-        for (int i = 0; i < 3; i++)
-            lin[i] = c[i] <= 0.04045 ? c[i] / 12.92 : pow((c[i] + 0.055) / 1.055, 2.4);
+        for (int i = 0; i < 3; i++) {
+            double v = fx_clamp(c[i], 0, 1);
+            lin[i] = v <= 0.04045 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4);
+        }
         double X = lin[0] * 0.4124564 + lin[1] * 0.3575761 + lin[2] * 0.1804375;
         double Y = lin[0] * 0.2126729 + lin[1] * 0.7151522 + lin[2] * 0.0721750;
         double Z = lin[0] * 0.0193339 + lin[1] * 0.1191920 + lin[2] * 0.9503041;
-        double fx = X / 0.95047, fy = Y, fz = Z / 1.08883;
-        fx = fx > 0.008856 ? cbrt(fx) : 7.787 * fx + 16.0 / 116.0;
-        fy = fy > 0.008856 ? cbrt(fy) : 7.787 * fy + 16.0 / 116.0;
-        fz = fz > 0.008856 ? cbrt(fz) : 7.787 * fz + 16.0 / 116.0;
-        double L = 116 * fy - 16, A = 500 * (fx - fy), B = 200 * (fy - fz);
-        if (f->ip[0]) L = 100 - p[0] * L; else L *= p[0];
-        L = fx_clamp(L, 0, 100);
-        if (f->ip[1]) A = B = 0;
-        A += p[1] * 128;
-        B += p[2] * 128;
-        fy = (L + 16) / 116;
-        fx = A / 500 + fy;
-        fz = fy - B / 200;
-        double xr = fx * fx * fx, yr = fy * fy * fy, zr = fz * fz * fz;
-        X = 0.95047 * (xr > 0.008856 ? xr : (fx - 16.0 / 116.0) / 7.787);
-        Y = (yr > 0.008856 ? yr : (fy - 16.0 / 116.0) / 7.787);
-        Z = 1.08883 * (zr > 0.008856 ? zr : (fz - 16.0 / 116.0) / 7.787);
-        lin[0] = X * 3.2404542 + Y * -1.5371385 + Z * -0.4985314;
-        lin[1] = X * -0.9692660 + Y * 1.8760108 + Z * 0.0415560;
-        lin[2] = X * 0.0556434 + Y * -0.2040259 + Z * 1.0572252;
-        for (int i = 0; i < 3; i++) {
-            lin[i] = fx_clamp(lin[i], 0, 1);
+        double xf = X / 0.95047, yf = Y, zf = Z / 1.08883;
+        xf = xf > 216.0 / 24389.0 ? cbrt(xf) : ((24389.0 / 27.0) * xf + 16.0) / 116.0;
+        yf = yf > 216.0 / 24389.0 ? cbrt(yf) : ((24389.0 / 27.0) * yf + 16.0) / 116.0;
+        zf = zf > 216.0 / 24389.0 ? cbrt(zf) : ((24389.0 / 27.0) * zf + 16.0) / 116.0;
+        double L = 116 * yf - 16, A = 500 * (xf - yf), B = 200 * (yf - zf);
+        L = (f->ip[0] ? 100 - L : L) * p[0];
+        double dk = 1 - fx_clamp(p[4], 0, 1);
+        A = (A + p[1] * 100.0) * dk;
+        B = (B + p[2] * 100.0) * dk;
+        double fy = (L + 16) / 116;
+        double fx = fy + A / 500, fz = fy - B / 200;
+        double xr = fx > 6.0 / 29.0 ? fx * fx * fx : ((116 * fx - 16) * 27.0) / 24389.0;
+        double yr = fy > 6.0 / 29.0 ? fy * fy * fy : ((116 * fy - 16) * 27.0) / 24389.0;
+        double zr = fz > 6.0 / 29.0 ? fz * fz * fz : ((116 * fz - 16) * 27.0) / 24389.0;
+        X = xr * 0.95047; Y = yr; Z = zr * 1.08883;
+        lin[0] = 3.2404542 * X - 1.5371385 * Y - 0.4985314 * Z;
+        lin[1] = -0.9692660 * X + 1.8760108 * Y + 0.0415560 * Z;
+        lin[2] = 0.0556434 * X - 0.2040259 * Y + 1.0572252 * Z;
+        for (int i = 0; i < 3; i++)
             c[i] = lin[i] <= 0.0031308 ? 12.92 * lin[i] : 1.055 * pow(lin[i], 1.0 / 2.4) - 0.055;
-        }
         break;
     }
     case FXE_GRADIENT: {
@@ -2392,14 +2531,16 @@ static void fx_point(const Fx *f, double c[3])
     }
     case FXE_LEVELS: {
         double lo = p[0], hi = p[1], out0 = p[2], out1 = p[3], gam = p[4];
-        if (hi - lo < 1e-5) hi = lo + 1e-5;
-        if (gam < 0.01) gam = 0.01;
+        double span = hi - lo;
+        if (fabs(span) < 1.0 / 255.0) span = 1.0 / 255.0;
+        double gp[4];
+        fx_levels_gamma(gam, gp);
         int ch = f->ip[0];
         for (int i = 0; i < 3; i++) {
             if (ch && ch != i + 1) continue;
-            double v = fx_clamp((c[i] - lo) / (hi - lo), 0, 1);
-            v = pow(v, 1.0 / gam);
-            c[i] = out0 + v * (out1 - out0);
+            double t = fx_clamp((c[i] - lo) / span, 0, 1);
+            double v = fx_clamp(out0 + (out1 - out0) * fx_levels_curve(t, gp), 0, 1);
+            c[i] = v;
         }
         break;
     }
@@ -2412,21 +2553,59 @@ static void fx_point(const Fx *f, double c[3])
         break;
     case FXE_SECCC: {
         double y = 0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2];
-        double cb = (c[2] - y) / 1.772, cr = (c[0] - y) / 1.402;
-        double Y = y * 255;
-        double m = fx_smoothstep(p[5] - p[7], p[5], Y) * (1 - fx_smoothstep(p[6], p[6] + p[7], Y));
-        double hue = atan2(cr, cb) * 0.15915494;
-        double dd = fabs(fmod(hue - p[8] / 360.0 + 0.5, 1.0) - 0.5);
-        if (dd < 0) dd += 1;
-        m *= 1 - fx_smoothstep(p[9] * 0.5 / 360.0, (p[9] * 0.5 + p[10]) / 360.0, dd);
-        double th = p[0] * M_PI / 180.0, sat = p[1];
-        double cb2 = cos(th) * sat * cb - sin(th) * sat * cr;
-        double cr2 = sin(th) * sat * cb + cos(th) * sat * cr;
-        double r = y + 1.402 * cr2, b = y + 1.772 * cb2;
-        double g = (y - 0.299 * r - 0.114 * b) / 0.587;
-        double n[3] = { r, g, b };
-        for (int i = 0; i < 3; i++) n[i] = pow(fx_clamp(n[i], 0, 1), p[2] > 0.01 ? 1.0 / p[2] : 100) * p[3] + p[4];
-        for (int i = 0; i < 3; i++) c[i] = c[i] + (fx_clamp(n[i], 0, 1) - c[i]) * fx_clamp(m, 0, 1);
+        double u = 0.492111 * (c[2] - y), v = 0.877283 * (c[0] - y);
+        double e = 1;
+        if (p[0]) {
+            double yy = fx_clamp(y, 0, 1);
+            double d = fmax(p[1] - yy, yy - p[2]);
+            double rr = d <= 0 ? 1 : p[3] <= 0 ? 0 : fmax(0, 1 - d / p[3]);
+            e *= rr * rr * (3 - 2 * rr);
+        }
+        double chroma = hypot(u, v);
+        if (p[4]) {
+            double yy = fmin(chroma, 162.0 / 255.0);
+            double d = fmax(p[5] - yy, yy - p[6]);
+            double rr = d <= 0 ? 1 : p[7] <= 0 ? 0 : fmax(0, 1 - d / p[7]);
+            e *= rr * rr * (3 - 2 * rr);
+        }
+        if (p[8]) {
+            double h = chroma < 1e-6 ? 0 : atan2(v, u) * 180.0 / M_PI;
+            double x = h - p[9] + 180.0;
+            x -= 360.0 * floor(x / 360.0);
+            double d = fabs(x - 180.0);
+            double rr = d <= p[10] ? 1.0 : p[11] <= 0 ? 0.0 : fmax(0.0, 1.0 - (d - p[10]) / p[11]);
+            e *= rr;
+        }
+        double m = e * e;
+        if (p[12] > 0.5) m = 1 - m;
+        if (p[13] > 0.5) { c[0] = c[1] = c[2] = m; break; }
+        double cr = p[14], sn = p[15];
+        double u1 = (u * cr - v * sn + p[16]) * p[18];
+        double v1 = (u * sn + v * cr + p[17]) * p[18];
+        double y1 = p[20] * fx_corr_gamma(y, p[19]) + p[21];
+        double Y = y + m * (y1 - y);
+        double U = u + m * (u1 - u);
+        double V = v + m * (v1 - v);
+        double b = Y + U / 0.492111;
+        double r = Y + V / 0.877283;
+        double g = (Y - 0.299 * r - 0.114 * b) / 0.587;
+        c[0] = r; c[1] = g; c[2] = b;
+        break;
+    }
+    case FXE_VBAL: {
+        double i = fx_clamp((c[0] + c[1] + c[2]) / 3.0, 0, 1);
+        double k = fx_tone_curve((int)p[3], i);
+        for (int j = 0; j < 3; j++) c[j] += p[j] * k;
+        break;
+    }
+    case FXE_VSAT: {
+        double y = 0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2];
+        double d[3] = { c[0] - y, c[1] - y, c[2] - y };
+        double at = hypot(d[0], hypot(d[1], d[2])) / 0.927204;
+        double t = fx_clamp(1 - fabs(at - p[1]) / p[2], 0, 1);
+        double k = t * t * (3 - 2 * t);
+        double g = 1 + p[0] * k + (at < p[1] ? p[3] : p[4]) * (1 - k);
+        for (int j = 0; j < 3; j++) c[j] = y + g * d[j];
         break;
     }
     case FXE_INVLUM: {
@@ -2710,12 +2889,15 @@ static int fx_cookie_masks(const char *dir, int w, int h, const Fx *e, char *ip,
     if (kind >= 10) { shape = 7; turns = kind - 10; }
     else if (kind >= 6) { shape = 6; turns = kind - 6; }
     int rx = (int)lround(e->p[3]), ry = (int)lround(e->p[4]);
-    if (rx < 1) rx = 1; if (rx > 20) rx = 20;
-    if (ry < 1) ry = 1; if (ry > 20) ry = 20;
+    if (rx < 1) rx = 1;
+    if (rx > 20) rx = 20;
+    if (ry < 1) ry = 1;
+    if (ry > 20) ry = 20;
     double cw = (double)w / rx, ch = (double)h / ry;
     double size = fmax(0, e->p[0]), feather = fmax(0, e->p[1]), border = fmax(0, e->p[2]);
     double cx = e->p[5], cy = 1.0 - e->p[6];   /* OFX center is bottom-up */
     double soft = fmax(feather * cw / 3.0, 1.0) / 2.0;
+    int cut = e->ip[1] != 0;
     for (int y = 0; y < h; y++)
         for (int x = 0; x < w; x++) {
             double u = fmod(((x + 0.5) / w) * rx, 1.0);
@@ -2727,8 +2909,13 @@ static int fx_cookie_masks(const char *dir, int w, int h, const Fx *e, char *ip,
             double core = fx_smoothstep(-soft, soft, d - border * cw / 2.0);
             double ring = sh - core;
             if (ring < 0) ring = 0;
-            fputc((int)lround(fx_clamp(core, 0, 1) * 255), fi);
-            fputc((int)lround(fx_clamp(sh, 0, 1) * 255), fo);
+            /* SandBox's Cookie Cutter output: original*coverage + borderColor*ring, opacity
+             * coverage+ring.  Store the opacity and the border's share of the straight color. */
+            double cov = cut ? 1.0 - sh : core;
+            double alpha = fx_clamp(cov + ring, 0, 1);
+            double weight = alpha > 1e-6 ? fx_clamp(ring / alpha, 0, 1) : 0;
+            fputc((int)lround(alpha * 255), fi);
+            fputc((int)lround(weight * 255), fo);
             fputc((int)lround(fx_clamp(ring, 0, 1) * 255), fr);
         }
     fclose(fi); fclose(fo); fclose(fr);
@@ -3867,6 +4054,71 @@ static void fx_geq_bump(Str *f, const Fx *e, int w, int h)
     sfree(&far); sfree(&reach); sfree(&k);
 }
 
+/* The Color Corrector (Secondary) mask as a geq expression, for its Alpha control. */
+static void fx_sec_mask_expr(Str *out, const Fx *f)
+{
+    const double *p = f->p;
+    ExprProg ep;
+    memset(&ep, 0, sizeof ep);
+    int y = ep_assign(&ep, "(0.299*r(X,Y)+0.587*g(X,Y)+0.114*b(X,Y))/255");
+    int u = -1, v = -1, ch = -1;
+    if (p[4] || p[8]) {
+        u = ep_assign(&ep, "0.492111*(b(X,Y)/255-ld(%d))", y);
+        v = ep_assign(&ep, "0.877283*(r(X,Y)/255-ld(%d))", y);
+        ch = ep_assign(&ep, "hypot(ld(%d),ld(%d))", u, v);
+    }
+    int e = ep_assign(&ep, "1");
+    if (p[0]) {
+        int rr;
+        if (p[3] > 0)
+            rr = ep_assign(&ep, "clip(1-max(%.12g-clip(ld(%d),0,1),clip(ld(%d),0,1)-%.12g)/%.12g,0,1)",
+                           p[1], y, y, p[2], p[3]);
+        else
+            rr = ep_assign(&ep, "if(gt(max(%.12g-clip(ld(%d),0,1),clip(ld(%d),0,1)-%.12g),0),0,1)",
+                           p[1], y, y, p[2]);
+        ep_set(&ep, rr, "ld(%d)*ld(%d)*(3-2*ld(%d))", rr, rr, rr);
+        ep_set(&ep, e, "ld(%d)*ld(%d)", e, rr);
+        ep_free(&ep, rr);
+    }
+    if (p[4]) {
+        Str satv = {0};
+        sa(&satv, "min(ld(%d),%.12g)", ch, 162.0 / 255.0);
+        int rr;
+        if (p[7] > 0)
+            rr = ep_assign(&ep, "clip(1-max(%.12g-(%s),(%s)-%.12g)/%.12g,0,1)",
+                           p[5], satv.s, satv.s, p[6], p[7]);
+        else
+            rr = ep_assign(&ep, "if(gt(max(%.12g-(%s),(%s)-%.12g),0),0,1)",
+                           p[5], satv.s, satv.s, p[6]);
+        sfree(&satv);
+        ep_set(&ep, rr, "ld(%d)*ld(%d)*(3-2*ld(%d))", rr, rr, rr);
+        ep_set(&ep, e, "ld(%d)*ld(%d)", e, rr);
+        ep_free(&ep, rr);
+    }
+    if (p[8]) {
+        int h = ep_assign(&ep, "if(lt(ld(%d),1e-6),0,atan2(ld(%d),ld(%d))*57.29577951308232)",
+                          ch, v, u);
+        int d = ep_assign(&ep, "abs((ld(%d)-%.12g+180)-360*floor((ld(%d)-%.12g+180)/360)-180)",
+                          h, p[9], h, p[9]);
+        int rr;
+        if (p[11] > 0)
+            rr = ep_assign(&ep, "clip(1-max(ld(%d)-%.12g,0)/%.12g,0,1)", d, p[10], p[11]);
+        else
+            rr = ep_assign(&ep, "if(gt(ld(%d),%.12g),0,1)", d, p[10]);
+        ep_set(&ep, e, "ld(%d)*ld(%d)", e, rr);
+        ep_free(&ep, rr);
+        ep_free(&ep, d);
+        ep_free(&ep, h);
+    }
+    if (u >= 0) ep_free(&ep, u);
+    if (v >= 0) ep_free(&ep, v);
+    if (ch >= 0) ep_free(&ep, ch);
+    if (p[12] > 0.5) ep_set(&ep, e, "1-ld(%d)*ld(%d)", e, e);
+    else ep_set(&ep, e, "ld(%d)*ld(%d)", e, e);
+    ep_finish(&ep, e, out);
+    ep_free(&ep, e);
+}
+
 static void effects(Str *f, Project *P, Clip *c, int w, int h, const char *workdir, int lbl, double tofs)
 {
     int idx = 0;
@@ -4564,6 +4816,36 @@ static void effects(Str *f, Project *P, Clip *c, int w, int h, const char *workd
             sa(f, "%s", horiz ? "hstack" : "vstack");
             break;
         }
+        case FXE_SECCC: {
+            Str m = {0};
+            fx_sec_mask_expr(&m, e);
+            sa(f, ",format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)'"
+                  ":a='clip(alpha(X,Y)*(1+(%s)*(%.12g-1)),0,255)'", m.s, e->p[22]);
+            sfree(&m);
+            char path[2400];
+            if (fx_write_lut(workdir, e, 1, path, sizeof path)) {
+                sa(f, ",format=rgba,lut3d=file=");
+                fesc(f, path);
+                sa(f, ":interp=tetrahedral");
+            }
+            break;
+        }
+        case FXE_THRESHOLD: {
+            double t = e->p[0] * 255.0;
+            sa(f, ",format=rgba,lutrgb=r='gte(val,%.12g)*255':g='gte(val,%.12g)*255'"
+                  ":b='gte(val,%.12g)*255':a='val'", t, t, t);
+            break;
+        }
+        case FXE_BRICON: {
+            double k = fx_bricon_slope(e), center = e->p[2];
+            double b = center + (e->p[0] - center) * k;
+            if (fabs(k - 1) < 1e-12 && fabs(b) < 1e-12) break;
+            sa(f, ",format=rgba,lutrgb=r='clip(val*%.12g+(%.12g)*255,0,255)'"
+                  ":g='clip(val*%.12g+(%.12g)*255,0,255)'"
+                  ":b='clip(val*%.12g+(%.12g)*255,0,255)':a='val'",
+               k, b, k, b, k, b);
+            break;
+        }
         case FXE_MATRIX:
             if (e->ip[3])
                 sa(f, ",format=rgba,colorchannelmixer=rr=%.5f:rg=%.5f:rb=%.5f:gr=%.5f:gg=%.5f:gb=%.5f:br=%.5f:bg=%.5f:bb=%.5f",
@@ -4577,32 +4859,24 @@ static void effects(Str *f, Project *P, Clip *c, int w, int h, const char *workd
                1 + 0.25 * e->p[0], 1 + 0.35 * e->p[0]);
             break;
         case FXE_COOKIE: {
-            char ip[2400], op[2400], rp[2400];
-            if (!fx_cookie_masks(workdir, w, h, e, ip, op, rp, sizeof ip)) break;
-            char lt[48], la[48], lm[48], lo[48], lc[48], lb[48], lr[48];
-            fx_label(lt, sizeof lt, lbl, idx, "t");
+            char ap[2400], wp[2400], rp[2400];
+            if (!fx_cookie_masks(workdir, w, h, e, ap, wp, rp, sizeof ap)) break;
+            char la[48], lc[48], lw[48], lm[48], aa[48];
             fx_label(la, sizeof la, lbl, idx, "a");
-            fx_label(lm, sizeof lm, lbl, idx, "m");
-            fx_label(lo, sizeof lo, lbl, idx, "o");
             fx_label(lc, sizeof lc, lbl, idx, "c");
-            fx_label(lb, sizeof lb, lbl, idx, "b");
-            fx_label(lr, sizeof lr, lbl, idx, "r");
-            sa(f, ",format=rgba,split[%s][%s];[%s]alphaextract[%s];", l2, lt, lt, la);
-            sa(f, "movie="); fesc(f, ip);
-            sa(f, ",loop=loop=-1:size=1,setpts=N/%g/TB[%s];", P->fps, lm);
-            if (e->ip[1]) sa(f, "[%s]negate[%s];", lm, lm);
-            sa(f, "[%s][%s]blend=all_mode=multiply[%s];", la, lm, la);
-            sa(f, "[%s][%s]alphamerge[%s];", l2, la, lo);
-            sa(f, "color=c=0x%02x%02x%02x:s=%dx%d:r=%g,format=rgba[%s];",
+            fx_label(lw, sizeof lw, lbl, idx, "w");
+            fx_label(lm, sizeof lm, lbl, idx, "m");
+            fx_label(aa, sizeof aa, lbl, idx, "z");
+            sa(f, ",format=rgb24[%s];", la);
+            sa(f, "color=c=0x%02x%02x%02x:s=%dx%d:r=%g,format=rgb24[%s];",
                (int)lround(fx_clamp(e->p[7], 0, 1) * 255), (int)lround(fx_clamp(e->p[8], 0, 1) * 255),
                (int)lround(fx_clamp(e->p[9], 0, 1) * 255), w, h, P->fps, lc);
-            sa(f, "movie="); fesc(f, e->ip[1] ? rp : op);
-            sa(f, ",loop=loop=-1:size=1,setpts=N/%g/TB[%s];", P->fps, lb);
-            sa(f, "[%s][%s]alphamerge[%s];", lc, lb, lr);
-            if (e->ip[1])
-                sa(f, "[%s][%s]overlay=x=0:y=0:format=auto:shortest=1", lo, lr);
-            else
-                sa(f, "[%s][%s]overlay=x=0:y=0:format=auto:shortest=1", lr, lo);
+            sa(f, "movie="); fesc(f, wp);
+            sa(f, ",loop=loop=-1:size=1,setpts=N/%g/TB,format=rgb24[%s];", P->fps, lw);
+            sa(f, "[%s][%s][%s]maskedmerge,format=rgb24[%s];", la, lc, lw, lm);
+            sa(f, "movie="); fesc(f, ap);
+            sa(f, ",loop=loop=-1:size=1,setpts=N/%g/TB,format=gray[%s];", P->fps, aa);
+            sa(f, "[%s][%s]alphamerge", lm, aa);
             break;
         }
         default:
@@ -6665,6 +6939,8 @@ static const char *FX_HSLWRAP_DXT = "8efd2490-1362-4ee2-90f1-158ed2ea24ac";     
 #define VFX_COOKIE FXE_COOKIE
 #define VFX_SPHERIZE FXE_SPHERIZE
 #define VFX_PINCH FXE_PINCH
+#define VFX_VBAL FXE_VBAL
+#define VFX_VSAT FXE_VSAT
 
 typedef struct { double t, w, h, cx, cy, rot; } VKey;
 typedef struct { char id[200], preset[256]; int np; OfxParam ps[48]; } VfxAnim;
@@ -6678,8 +6954,8 @@ typedef struct {
     char name[256];                  /* printable name */
     VFxKey key[6]; int nkey;
     VfxAnim *anim;                   /* full OFX parameter keyframes for generic sampling */
-    double amount, hue, sat, lum, bright, contrast, a, b;
-    int invert, desat;
+    double amount, hue, sat, lum, bright, contrast, bcenter, a, b;
+    int invert; double desat;
     double angle, cx, cy;
     float mtx[12];
     int nstops;
@@ -6784,6 +7060,7 @@ typedef struct {
     VGen *gen; int ngen;
     char (*mname)[512]; char (*mpath)[2048]; int nmedia;
     int proj_w, proj_h; double proj_fps;
+    uint32_t proj_version, proj_pixfmt; int video_levels;
     /* walking state */
     int cur; size_t scope_lo, scope_hi; int have_scope;
     double *pitch_values; int npitch, cap_pitch;
@@ -6857,7 +7134,7 @@ static void vfx_defaults(VFx *v)
 {
     memset(v, 0, sizeof *v);
     v->orig_type = VFX_UNKNOWN;
-    v->amount = 1; v->sat = 1; v->lum = 1;
+    v->amount = 1; v->sat = 1; v->lum = 1; v->bcenter = 0.5;
 }
 
 static void vfx_capture_key(VFx *v, int field, const OfxParam *p)
@@ -6998,7 +7275,7 @@ static void lab_or_blur_ofx(VFx *v, const char *id, const OfxParam *ps, int np)
         v->a = ofx_get(ps, np, "Channela", 0);
         v->b = ofx_get(ps, np, "Channelb", 0);
         v->invert = ofx_get(ps, np, "InvertLuminance", 0) != 0;
-        v->desat = ofx_get(ps, np, "Desaturate", 0) != 0;
+        v->desat = ofx_get(ps, np, "Desaturate", 0);
     } else if (ci_contains(id, ":linearblur")) {
         v->type = VFX_LINEARBLUR;
         v->angle = ofx_get(ps, np, "Angle", 0);
@@ -7036,6 +7313,71 @@ static void lab_or_blur_ofx(VFx *v, const char *id, const OfxParam *ps, int np)
     }
 }
 
+
+typedef struct { double t, u, v, slope; } WbLine;
+static const WbLine WB_LINES[] = {
+    {0, 0.18006, 0.26352, -0.24341}, {10, 0.18066, 0.26589, -0.25479}, {20, 0.18133, 0.26846, -0.26876},
+    {30, 0.18208, 0.27119, -0.28539}, {40, 0.18293, 0.27407, -0.3047}, {50, 0.18388, 0.27709, -0.32675},
+    {60, 0.18494, 0.28021, -0.35156}, {70, 0.18611, 0.28342, -0.37915}, {80, 0.1874, 0.28668, -0.40955},
+    {90, 0.1888, 0.28997, -0.44278}, {100, 0.19032, 0.29326, -0.47888}, {125, 0.19462, 0.30141, -0.58204},
+    {150, 0.19962, 0.30921, -0.70471}, {175, 0.20525, 0.31647, -0.84901}, {200, 0.21142, 0.32312, -1.0182},
+    {225, 0.21807, 0.32909, -1.2168}, {250, 0.22511, 0.33439, -1.4512}, {275, 0.23247, 0.33904, -1.7298},
+    {300, 0.2401, 0.34308, -2.0637}, {325, 0.24702, 0.34655, -2.4681}, {350, 0.25591, 0.34951, -2.9641},
+    {375, 0.264, 0.352, -3.5814}, {400, 0.27218, 0.35407, -4.3633}, {425, 0.28039, 0.35577, -5.3762},
+    {450, 0.28863, 0.35714, -6.7262}, {475, 0.29685, 0.35823, -8.5955}, {500, 0.30505, 0.35907, -11.324},
+    {525, 0.3132, 0.35968, -15.628}, {550, 0.32129, 0.36011, -23.325}, {575, 0.32931, 0.36038, -40.77},
+    {600, 0.33724, 0.36051, -116.45}
+};
+
+static void fx_wb_chromaticity(double temperature, double tint, double *ox, double *oy)
+{
+    double r = 1e6 / fmax(1, temperature);
+    int i = 0, n = (int)(sizeof WB_LINES / sizeof WB_LINES[0]);
+    while (i < n - 2 && !(r < WB_LINES[i + 1].t)) i++;
+    WbLine a = WB_LINES[i], b = WB_LINES[i + 1];
+    double f = (b.t - r) / (b.t - a.t);
+    double la = hypot(1, a.slope), lb = hypot(1, b.slope);
+    double du = f / la + (1 - f) / lb;
+    double dv = (f * a.slope) / la + ((1 - f) * b.slope) / lb;
+    double nn = hypot(du, dv);
+    double u = a.u * f + b.u * (1 - f) + ((du / nn) * tint) / -3000.0;
+    double v = a.v * f + b.v * (1 - f) + ((dv / nn) * tint) / -3000.0;
+    double d = u - 4 * v + 2;
+    *ox = 1.5 * u / d;
+    *oy = v / d;
+}
+
+static void fx_wb_neutral(double temperature, double tint, double c[3])
+{
+    double x, y;
+    fx_wb_chromaticity(temperature, tint, &x, &y);
+    double v0 = 0.5 * x / y, v1 = 0.5, v2 = 0.5 * (1 - x - y) / y;
+    c[0] = fmax(0, 1.0498110175 * v0 - 0.0000974845 * v2);
+    c[1] = fmax(0, -0.4959030231 * v0 + 1.3733130458 * v1 + 0.0982400361 * v2);
+    c[2] = fmax(0, 0.9912520182 * v2);
+}
+
+static void fx_wb_affine(double temperature, double tint, double amount, double brightness, double m[3][3], double o[3])
+{
+    temperature = fx_clamp(temperature, 1700, 15000);
+    tint = fx_clamp(tint, -100, 100);
+    double c[3];
+    fx_wb_neutral(temperature, tint, c);
+    double y = 0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2];
+    double u = 0.492111 * (c[2] - y), v = 0.877283 * (c[0] - y);
+    double size = hypot(u, v);
+    double a = fx_clamp(amount, 0, 1);
+    double k = size > 1e-9 ? (-a * a) / 2.0 / size : 0;
+    double b = fmax(0, brightness) - 1;
+    double w[3] = {0.299, 0.587, 0.114};
+    for (int i = 0; i < 3; i++)
+        for (int j = 0; j < 3; j++) m[i][j] = (i == j ? 1 : 0) + b * w[j];
+    double yy = 0, uu = k * u, vv = k * v;
+    double r = yy + vv / 0.877283, bl = yy + uu / 0.492111;
+    double g = (yy - 0.299 * r - 0.114 * bl) / 0.587;
+    o[0] = r; o[1] = g; o[2] = bl;
+}
+
 static void ofx_effect(VFx *v, const char *id, const char *preset, const OfxParam *ps, int np)
 {
     if (ci_contains(id, ":mirror")) {
@@ -7071,13 +7413,12 @@ static void ofx_effect(VFx *v, const char *id, const char *preset, const OfxPara
     if (ci_contains(id, ":levels")) {
         v->type = FXE_LEVELS;
         v->ip[0] = (int)ofx_get(ps, np, "Channel", 0);
+        if (v->ip[0] < 0 || v->ip[0] > 4) v->ip[0] = 0;
         v->prm[0] = ofx_get(ps, np, "InputStart", 0);
         v->prm[1] = ofx_get(ps, np, "InputEnd", 1);
         v->prm[2] = ofx_get(ps, np, "OutputStart", 0);
         v->prm[3] = ofx_get(ps, np, "OutputEnd", 1);
         v->prm[4] = ofx_get(ps, np, "Gamma", 1);
-        if (v->prm[1] - v->prm[0] < 1e-5) v->prm[1] = v->prm[0] + 1e-5;
-        if (v->prm[4] < 0.01) v->prm[4] = 0.01;
         v->orig_type = FXE_LEVELS;
         if (fabs(v->prm[0]) < 1e-9 && fabs(v->prm[1] - 1) < 1e-9 &&
             fabs(v->prm[2]) < 1e-9 && fabs(v->prm[3] - 1) < 1e-9 &&
@@ -7129,12 +7470,15 @@ static void ofx_effect(VFx *v, const char *id, const char *preset, const OfxPara
         return;
     }
     if (ci_contains(id, ":saturationadjust")) {
-        v->type = VFX_HSL;
-        v->hue = 0;
-        v->sat = ofx_get(ps, np, "Saturation", ofx_get(ps, np, "Amount", 1));
-        v->lum = 1;
-        v->orig_type = VFX_HSL;
-        if (fabs(v->sat - 1) < 1e-6) v->type = VFX_NOOP;
+        v->type = VFX_VSAT;
+        double *q = v->prm;
+        double amount = ofx_get(ps, np, "Amount", 0);
+        double center = ofx_get(ps, np, "Center", 0.5);
+        double spread = ofx_get(ps, np, "Spread", 0.5);
+        double low = ofx_get(ps, np, "Low", 0), high = ofx_get(ps, np, "High", 0);
+        q[0] = amount; q[1] = center; q[2] = fmax(1e-6, spread / 2.0); q[3] = low; q[4] = high;
+        v->orig_type = VFX_VSAT;
+        if (fabs(amount) < 1e-9 && fabs(low) < 1e-9 && fabs(high) < 1e-9) v->type = VFX_NOOP;
         return;
     }
     if (ci_contains(id, ":sharpen")) {
@@ -7318,9 +7662,9 @@ static void ofx_effect(VFx *v, const char *id, const char *preset, const OfxPara
         }
     } else if (ci_contains(id, ":blackandwhite") || ci_contains(id, ":monochrome") || ci_contains(id, ":grayscale")) {
         v->type = VFX_GRAYSCALE;
-        v->amount = ofx_get(ps, np, "Amount", ofx_get(ps, np, "Blend", 1));
-        vfx_capture_key(v, VKF_AMOUNT, ofx_find(ps, np, "Amount"));
+        v->amount = ofx_get(ps, np, "BlendAmount", ofx_get(ps, np, "Amount", ofx_get(ps, np, "Blend", 1)));
         vfx_capture_key(v, VKF_AMOUNT, ofx_find(ps, np, "BlendAmount"));
+        vfx_capture_key(v, VKF_AMOUNT, ofx_find(ps, np, "Amount"));
     } else if (ci_contains(id, ":sepia")) {
         v->type = VFX_SEPIA;
         v->amount = ofx_get(ps, np, "Amount", ofx_get(ps, np, "Blend", 1));
@@ -7338,6 +7682,7 @@ static void ofx_effect(VFx *v, const char *id, const char *preset, const OfxPara
         v->type = VFX_BRICON;
         v->bright = ofx_get(ps, np, "Brightness", 0);
         v->contrast = ofx_get(ps, np, "Contrast", 0);
+        v->bcenter = ofx_get(ps, np, "ContrastCenter", 0.5);
         vfx_capture_key(v, VKF_BRIGHT, ofx_find(ps, np, "Brightness"));
         vfx_capture_key(v, VKF_CONTRAST, ofx_find(ps, np, "Contrast"));
     } else if (ci_contains(id, ":labadjust") || ci_contains(id, ":linearblur") || ci_contains(id, ":radialblur") ||
@@ -7388,46 +7733,108 @@ static void ofx_effect(VFx *v, const char *id, const char *preset, const OfxPara
         v->prm[1] = ofx_get(ps, np, "Height", 1);
     } else if (ci_contains(id, ":colorcorrectorsecondary")) {
         double *q = v->prm;
-        q[0] = ofx_get(ps, np, "RotateHue", 0); q[1] = ofx_get(ps, np, "Saturation", 1);
-        q[2] = ofx_get(ps, np, "Gamma", 1); q[3] = ofx_get(ps, np, "Gain", 1); q[4] = ofx_get(ps, np, "Offset", 0);
-        int el = ofx_get(ps, np, "EnableLimitLuminance", 1) != 0, eh = ofx_get(ps, np, "EnableLimitHue", 1) != 0;
-        q[5] = el ? ofx_get(ps, np, "LimitLuminanceLow", 0) : 0;
-        q[6] = el ? ofx_get(ps, np, "LimitLuminanceHigh", 255) : 255;
-        q[7] = el ? ofx_get(ps, np, "LimitLuminanceSmooth", 0) : 0;
-        q[8] = ofx_get(ps, np, "LimitHueCenter", 180);
-        q[9] = eh ? ofx_get(ps, np, "LimitHueWidth", 360) : 360;
-        q[10] = ofx_get(ps, np, "LimitHueSmooth", 0);
-        if (q[9] >= 360) q[9] = 1000;
-        int noop = fabs(q[0]) < 1e-6 && fabs(q[1] - 1) < 1e-6 && fabs(q[2] - 1) < 1e-6 &&
-                   fabs(q[3] - 1) < 1e-6 && fabs(q[4]) < 1e-6;
+        const OfxParam *ch = ofx_find(ps, np, "Chrominance");
+        double calpha = ch && ch->nv >= 2 ? ch->v[0] : 0;
+        double cmag = ch && ch->nv >= 2 ? ch->v[1] : 0;
+        cmag = fx_clamp(cmag, 0, 1);
+        double am = 0.5 * cmag * cmag;
+        double rot = ofx_get(ps, np, "RotateHue", 0);
+        double sat = ofx_get(ps, np, "Saturation", 1), gam = ofx_get(ps, np, "Gamma", 1);
+        double gain = ofx_get(ps, np, "Gain", 1), off = ofx_get(ps, np, "Offset", 0);
+        double alpha = fx_clamp(ofx_get(ps, np, "Alpha", 1), 0, 1);
+        const OfxParam *pm = ofx_find(ps, np, "ShowMask");
+        const OfxParam *im = ofx_find(ps, np, "InvertMask");
+        int show = pm && pm->nv ? pm->v[0] != 0 : 0;
+        int inv = im && im->nv ? im->v[0] != 0 : 0;
+        const OfxParam *p;
+        q[0] = (p = ofx_find(ps, np, "EnableLimitLuminance")) && p->nv ? p->v[0] != 0 : 1;
+        q[1] = ofx_get(ps, np, "LimitLuminanceLow", 0) / 255.0;
+        q[2] = ofx_get(ps, np, "LimitLuminanceHigh", 255) / 255.0;
+        q[3] = fmax(0, ofx_get(ps, np, "LimitLuminanceSmooth", 0)) / 255.0;
+        q[4] = (p = ofx_find(ps, np, "EnableLimitSaturation")) && p->nv ? p->v[0] != 0 : 1;
+        q[5] = ofx_get(ps, np, "LimitSaturationLow", 0) / 255.0;
+        q[6] = ofx_get(ps, np, "LimitSaturationHigh", 162) / 255.0;
+        q[7] = fmax(0, ofx_get(ps, np, "LimitSaturationSmooth", 0)) / 255.0;
+        q[8] = (p = ofx_find(ps, np, "EnableLimitHue")) && p->nv ? p->v[0] != 0 : 1;
+        q[9] = ofx_get(ps, np, "LimitHueCenter", 180);
+        q[10] = fmax(0, ofx_get(ps, np, "LimitHueWidth", 360)) / 2.0;
+        q[11] = fmax(0, ofx_get(ps, np, "LimitHueSmooth", 0));
+        q[12] = inv; q[13] = show;
+        q[14] = cos(rot * M_PI / 180.0); q[15] = sin(rot * M_PI / 180.0);
+        q[16] = am * cos(calpha * M_PI / 180.0); q[17] = am * sin(calpha * M_PI / 180.0);
+        q[18] = fmax(0, sat); q[19] = fx_corr_power(gam);
+        q[20] = gain; q[21] = off / 255.0; q[22] = alpha;
+        double rm = fmod(rot, 360.0); if (rm < 0) rm += 360;
+        int noop = !show && cmag == 0 && rm == 0 && sat == 1 && gam == 1 && gain == 1 && off == 0 && alpha == 1;
         v->orig_type = VFX_SECCC;
         v->type = noop ? VFX_NOOP : VFX_SECCC;
     } else if (ci_contains(id, ":cookiecutter")) {
         double *q = v->prm;
         const OfxParam *col = ofx_find(ps, np, "Color"), *cen = ofx_find(ps, np, "Center");
         v->ip[0] = (int)ofx_get(ps, np, "Shape", 0); v->ip[1] = (int)ofx_get(ps, np, "Method", 0);
-        q[0] = ofx_get(ps, np, "Size", 0.25); q[1] = ofx_get(ps, np, "Feather", 0); q[2] = ofx_get(ps, np, "Border", 0);
+        q[0] = ofx_get(ps, np, "Size", 0.5); q[1] = ofx_get(ps, np, "Feather", 0); q[2] = ofx_get(ps, np, "Border", 0);
         q[3] = ofx_get(ps, np, "RepeatX", 1); q[4] = ofx_get(ps, np, "RepeatY", 1);
         q[5] = cen && cen->nv >= 2 ? cen->v[0] : 0.5; q[6] = cen && cen->nv >= 2 ? cen->v[1] : 0.5;
-        for (int k = 0; k < 3; k++) q[7 + k] = col && col->nv >= 3 ? col->v[k] : 0;
+        for (int k = 0; k < 3; k++) q[7 + k] = col && col->nv >= 3 ? col->v[k] : 1;
         if (q[3] < 1) q[3] = 1;
         if (q[4] < 1) q[4] = 1;
         v->type = VFX_COOKIE;
     } else if (ci_contains(id, ":colorcorrector") && !ci_contains(id, "secondary")) {
-        double sat = ofx_get(ps, np, "Saturation", 1), gain = ofx_get(ps, np, "Gain", 1), off = ofx_get(ps, np, "Offset", 0);
-        v->orig_type = VFX_COLORCORR;
-        v->type = fabs(sat - 1) < 1e-6 && fabs(gain - 1) < 1e-6 && fabs(off) < 1e-6 ? VFX_NOOP : VFX_COLORCORR;
-        static const double L[3] = { 0.299, 0.587, 0.114 };
-        for (int i = 0; i < 3; i++) {
-            for (int j = 0; j < 3; j++) v->mtx[i * 4 + j] = (float)(gain * ((1 - sat) * L[j] + (i == j ? sat : 0)));
-            v->mtx[i * 4 + 3] = (float)off;
+        double *q = v->prm;
+        static const char *W[3] = { "Low", "Mid", "High" };
+        for (int wi = 0; wi < 3; wi++) {
+            const OfxParam *w = ofx_find(ps, np, W[wi]);
+            double ang = w && w->nv >= 2 ? w->v[0] : 0;
+            double mag = w && w->nv >= 2 ? fx_clamp(w->v[1], 0, 1) : 0;
+            double a = 0.5 * mag * mag;
+            q[wi * 2] = a * cos(ang * M_PI / 180.0);
+            q[wi * 2 + 1] = a * sin(ang * M_PI / 180.0);
         }
+        double sat = ofx_get(ps, np, "Saturation", 1);
+        double gam = ofx_get(ps, np, "Gamma", 1);
+        double gain = ofx_get(ps, np, "Gain", 1);
+        double off = ofx_get(ps, np, "Offset", 0);
+        q[6] = fmax(0, sat);
+        q[7] = fx_corr_power(gam);
+        q[8] = gain;
+        q[9] = off / 255.0;
+        int noop = fabs(q[0]) < 1e-9 && fabs(q[1]) < 1e-9 && fabs(q[2]) < 1e-9 &&
+                   fabs(q[3]) < 1e-9 && fabs(q[4]) < 1e-9 && fabs(q[5]) < 1e-9 &&
+                   fabs(sat - 1) < 1e-9 && fabs(gam - 1) < 1e-9 && fabs(gain - 1) < 1e-9 && fabs(off) < 1e-9;
+        v->ip[0] = 1;
+        v->orig_type = VFX_COLORCORR;
+        v->type = noop ? VFX_NOOP : VFX_COLORCORR;
+    } else if (ci_contains(id, ":whitebalance")) {
+        double temp = ofx_get(ps, np, "Temperature", 5999);
+        double tint = ofx_get(ps, np, "Tint", 10);
+        double amount = ofx_get(ps, np, "AmountOfCorrection", 0);
+        if (ofx_find(ps, np, "AmountOfCorrection") == NULL) amount = ofx_get(ps, np, "Amount", 0);
+        double bright = ofx_get(ps, np, "Brightness", 1);
+        double m[3][3], o[3];
+        fx_wb_affine(temp, tint, amount, bright, m, o);
+        v->type = VFX_MATRIX;
+        for (int i = 0; i < 3; i++) {
+            for (int j = 0; j < 3; j++) v->mtx[i * 4 + j] = (float)m[i][j];
+            v->mtx[i * 4 + 3] = (float)o[i];
+        }
+        int noop = fabs(o[0]) < 1e-12 && fabs(o[1]) < 1e-12 && fabs(o[2]) < 1e-12 && fabs(bright - 1) < 1e-12;
+        v->orig_type = VFX_MATRIX;
+        if (noop) v->type = VFX_NOOP;
     } else if (ci_contains(id, ":colorbalance")) {
         double r = ofx_get(ps, np, "Red", 0), g = ofx_get(ps, np, "Green", 0), bb = ofx_get(ps, np, "Blue", 0);
-        v->orig_type = VFX_COLORCORR;
-        v->type = fabs(r) + fabs(g) + fabs(bb) < 1e-6 ? VFX_NOOP : VFX_COLORCORR;
-        for (int i = 0; i < 12; i++) v->mtx[i] = i % 5 == 0 ? 1.0f : 0.0f;
-        v->mtx[3] = (float)(r * 0.5); v->mtx[7] = (float)(g * 0.5); v->mtx[11] = (float)(bb * 0.5);
+        int type = (int)ofx_get(ps, np, "Type", 1);
+        if (type < 0 || type > 2) type = 1;
+        const OfxParam *pr = ofx_find(ps, np, "PreserveLuminosity");
+        if (!pr) pr = ofx_find(ps, np, "Preserve");
+        int preserve = pr && pr->nv ? pr->v[0] != 0 : 1;
+        if (preserve) {
+            double mean = (r + g + bb) / 3.0;
+            r = 1.5 * (r - mean); g = 1.5 * (g - mean); bb = 1.5 * (bb - mean);
+        }
+        double *q = v->prm;
+        q[0] = r; q[1] = g; q[2] = bb; q[3] = type;
+        v->orig_type = VFX_VBAL;
+        v->type = fabs(r) + fabs(g) + fabs(bb) < 1e-9 ? VFX_NOOP : VFX_VBAL;
     } else if (ci_contains(id, "newblue.elimageMapper")) {
         if (ci_contains(preset, "rotate")) {
             v->type = FXE_SWIRL_DEG;
@@ -7804,18 +8211,19 @@ static void parse_vfx_one(const uint8_t *b, size_t bl, VFx *v)
                 double d[21];
                 for (size_t i = 0; i < 21; i++) d[i] = i * 8 + 8 <= pl ? rdd(pp + i * 8) : 0;
                 int base = (rd32(b) == 0x38) ? 1 : 0;
-                double *q = v->prm;
-                q[0] = d[base + 6];                 /* rotate hue */
-                q[1] = d[base + 3];                 /* saturation */
-                q[2] = d[base + 4];                 /* gamma */
-                q[3] = d[base + 5];                 /* gain */
-                q[4] = 0;                           /* offset */
-                q[5] = d[base + 8]; q[6] = d[base + 9]; q[7] = d[base + 10];
-                q[8] = d[base + 14]; q[9] = d[base + 15] > 0 ? d[base + 15] : 1000;
-                q[10] = d[base + 16];
-                if (q[9] >= 360) q[9] = 1000;
-                int noop = fabs(q[0]) < 1e-6 && fabs(q[1] - 1) < 1e-6 && fabs(q[2] - 1) < 1e-6 &&
-                           fabs(q[3] - 1) < 1e-6 && fabs(q[4]) < 1e-6;
+                double old[11];
+                old[0] = d[base + 6];               /* rotate hue */
+                old[1] = d[base + 3];               /* saturation */
+                old[2] = d[base + 4];               /* gamma */
+                old[3] = d[base + 5];               /* gain */
+                old[4] = 0;                         /* offset */
+                old[5] = d[base + 8]; old[6] = d[base + 9]; old[7] = d[base + 10];
+                old[8] = d[base + 14]; old[9] = d[base + 15] > 0 ? d[base + 15] : 360;
+                old[10] = d[base + 16];
+                if (old[9] >= 360) old[9] = 360;
+                fx_sec_old_to_new(v->prm, old);
+                int noop = fabs(old[0]) < 1e-6 && fabs(old[1] - 1) < 1e-6 && fabs(old[2] - 1) < 1e-6 &&
+                           fabs(old[3] - 1) < 1e-6 && fabs(old[4]) < 1e-6;
                 v->orig_type = VFX_SECCC;
                 v->type = noop ? VFX_NOOP : VFX_SECCC;
             }
@@ -8743,6 +9151,14 @@ static int settings_cb(Veg *V, const char *g, size_t o, size_t sz, int isl, void
     if (!strncmp(g, "b28f2d5a", 8) && !isl) {
         const uint8_t *b = V->d + o + 24;
         size_t bl = sz - 24;
+        if (bl >= 8) V->proj_version = rd32(b + 4);
+        if (bl >= 0x70) {
+            size_t at = rd32(b);
+            at += rd32(b + 0x3c); at += rd32(b + 0x40);
+            at += rd32(b + 0x44); at += rd32(b + 0x6c);
+            if (at + 0x10 <= bl) V->proj_pixfmt = rd32(b + at + 0x0c);
+        }
+        V->video_levels = V->proj_version < 0x120000 && V->proj_pixfmt == 28;
         if (bl >= 24) { double f = rdd(b + 16); if (f >= 1 && f <= 240) V->proj_fps = f; }
         for (size_t k = 0; k + 12 <= bl; k += 2) {
             uint32_t w = rd32(b + k), h = rd32(b + k + 4), tag = rd32(b + k + 8);
@@ -9017,6 +9433,8 @@ static const char *vfx_type_name(int t)
     case FXE_CROP: return "Crop";
     case FXE_LEVELS: return "Levels";
     case FXE_CHROMAKEY: return "Chroma Keyer";
+    case FXE_VBAL: return "Color Balance";
+    case FXE_VSAT: return "Saturation Adjust";
     case FXE_GHOST: return "AE Ghost";
     case FXE_LINEDRAW: return "AE Line Drawing";
     case FXE_GLOWPRO: return "LE Glow Pro";
@@ -9091,7 +9509,7 @@ static int count_total(const Count *c, int n)
 }
 
 /* Serialize one VFx as a tved fx="name:numbers" option. */
-static void emit_vfx(Str *b, const VFx *v)
+static void emit_vfx(Str *b, const VFx *v, int video_levels)
 {
     double *q = (double *)v->prm;
     switch (v->type) {
@@ -9102,13 +9520,24 @@ static void emit_vfx(Str *b, const VFx *v)
         if (v->ip[0]) sa(b, " fx=\"sepia:%.9g,%.9g,%.9g,%.9g,%.9g\"", v->prm[3], v->prm[4], v->prm[0], v->prm[1], v->prm[2]);
         else sa(b, " fx=\"sepia:%.9g\"", v->amount);
         break;
-    case FXE_BRICON: sa(b, " fx=\"bricon:%.9g,%.9g\"", v->bright, v->contrast); break;
-    case FXE_MATRIX: case FXE_COLORCORR:
+    case FXE_BRICON: sa(b, " fx=\"bricon:%.9g,%.9g,%.9g\"", v->bright, v->contrast, v->bcenter); break;
+    case FXE_MATRIX:
         sa(b, " fx=\"matrix:");
         for (int i = 0; i < 12; i++) sa(b, "%s%.9g", i ? "," : "", v->mtx[i]);
         sa(b, "\"");
         break;
-    case FXE_LAB: sa(b, " fx=\"lab:%.9g,%.9g,%.9g,%d,%d\"", v->lum, v->a, v->b, v->invert, v->desat); break;
+    case FXE_COLORCORR:
+        if (v->ip[0]) {
+            sa(b, " fx=\"vcc:");
+            for (int i = 0; i < 10; i++) sa(b, "%s%.9g", i ? "," : "", q[i]);
+            sa(b, "\"");
+        } else {
+            sa(b, " fx=\"matrix:");
+            for (int i = 0; i < 12; i++) sa(b, "%s%.9g", i ? "," : "", v->mtx[i]);
+            sa(b, "\"");
+        }
+        break;
+    case FXE_LAB: sa(b, " fx=\"lab:%.9g,%.9g,%.9g,%d,%.9g\"", v->lum, v->a, v->b, v->invert, v->desat); break;
     case FXE_GRADIENT:
         sa(b, " fx=\"%s:%.9g,%d", v->ip[0] ? "gradadd" : "gradient", v->amount, v->nstops);
         for (int i = 0; i < v->nstops; i++)
@@ -9119,10 +9548,13 @@ static void emit_vfx(Str *b, const VFx *v)
     case FXE_LINEARBLUR: sa(b, " fx=\"linearblur:%.9g,%.9g\"", v->angle, v->amount); break;
     case FXE_RADIALBLUR: sa(b, " fx=\"radialblur:%.9g,%.9g,%.9g\"", v->amount, v->cx, v->cy); break;
     case FXE_GAUSSBLUR: sa(b, " fx=\"gblur:%.9g,%.9g\"", v->amount, v->prm[1]); break;
-    case FXE_THRESHOLD: sa(b, " fx=\"threshold:%.9g\"", v->amount); break;
+    case FXE_THRESHOLD:
+        if (video_levels) sa(b, " fx=\"threshold:%.9g,1\"", v->amount);
+        else sa(b, " fx=\"threshold:%.9g\"", v->amount);
+        break;
     case FXE_SECCC:
         sa(b, " fx=\"seccc:");
-        for (int i = 0; i < 11; i++) sa(b, "%s%.9g", i ? "," : "", q[i]);
+        for (int i = 0; i < 23; i++) sa(b, "%s%.9g", i ? "," : "", q[i]);
         sa(b, "\"");
         break;
     case FXE_DEFORM: {
@@ -9291,9 +9723,11 @@ static void emit_vfx(Str *b, const VFx *v)
         sa(b, " fx=\"crop:%d,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g\"",
            (int)v->prm[0], v->prm[1], v->prm[2], v->prm[3], v->prm[4], v->prm[5], v->prm[6]);
         break;
+    case FXE_VBAL: sa(b, " fx=\"vbal:%.9g,%.9g,%.9g,%d\"", q[0], q[1], q[2], (int)q[3]); break;
+    case FXE_VSAT: sa(b, " fx=\"vsat:%.9g,%.9g,%.9g,%.9g,%.9g\"", q[0], q[1], q[2], q[3], q[4]); break;
     case FXE_LEVELS:
-        sa(b, " fx=\"levels:%d,%.9g,%.9g,%.9g,%.9g,%.9g\"", v->ip[0],
-           v->prm[0], v->prm[1], v->prm[2], v->prm[3], v->prm[4]);
+        sa(b, " fx=\"levels:%d,%.9g,%.9g,%.9g,%.9g,%.9g\"", (int)v->ip[0],
+           q[0], q[1], q[2], q[3], q[4]);
         break;
     case FXE_CHROMAKEY:
         sa(b, " fx=\"chromakey:");
@@ -9742,7 +10176,7 @@ static char *veg_to_tved(const char *vegfile, VegOpt *O)
         if (!O->no_fx) {
             for (int k = 0; k < e->nfx; k++) {
                 VFx *f = &e->fx[k];
-                if (f->type >= 0) { emit_vfx(&fxo, f); count_add(&fxdone, &nfd, vfx_done_name(f)); }
+                if (f->type >= 0) { emit_vfx(&fxo, f, V.video_levels); count_add(&fxdone, &nfd, vfx_done_name(f)); }
                 else if (f->type == VFX_NOOP) {
                     char key[512];
                     vfx_noop_key(f, key, sizeof key);
@@ -9758,7 +10192,7 @@ static char *veg_to_tved(const char *vegfile, VegOpt *O)
             if (e->track >= 0 && e->track < 512 && !e->trackfx_done)
                 for (int k = 0; k < V.ntfx[e->track]; k++) {
                     VFx *f = &V.tfx[e->track][k];
-                    if (f->type >= 0) { emit_vfx(&fxo, f); count_add(&fxdone, &nfd, vfx_done_name(f)); }
+                    if (f->type >= 0) { emit_vfx(&fxo, f, V.video_levels); count_add(&fxdone, &nfd, vfx_done_name(f)); }
                     else if (f->type == VFX_NOOP) {
                         char key[512];
                         vfx_noop_key(f, key, sizeof key);
@@ -10037,7 +10471,10 @@ static int pull_veg_opts(int argc, char **argv, int from, VegOpt *O)
             else if (!strcmp(nm, "hue")) snprintf(out, sizeof out, "hsl:%.9g,1,1", (val ? atof(val) : 1.0) / 360.0);
             else if (!strcmp(nm, "sat")) snprintf(out, sizeof out, "hsl:0,%s,1", val ? val : "1");
             else if (!strcmp(nm, "bright")) snprintf(out, sizeof out, "bricon:%s,0", val ? val : "0");
-            else if (!strcmp(nm, "contrast")) snprintf(out, sizeof out, "bricon:0,%.9g", (val ? atof(val) : 1.0) - 1.0);
+            else if (!strcmp(nm, "contrast")) {
+                double m = val ? atof(val) : 1.0;
+                snprintf(out, sizeof out, "bricon:0,%.9g,0.5", m <= 1 ? m - 1 : 1 - 1 / m);
+            }
             else if (!strcmp(nm, "punch")) snprintf(out, sizeof out, "punch:%s", val ? val : "1");
             else if (!strcmp(nm, "chmix")) snprintf(out, sizeof out, "chmix:%s", val ? val : "");
             else if (strchr(nm, ':')) snprintf(out, sizeof out, "%s", nm);
@@ -10305,11 +10742,13 @@ static void usage(void)
          "  punch=A       0..2 contrast+colour boost  chmix=9 weights  channel mixer\n"
          "  fx=\"NAME[:numbers]\"  any Vegas effect, repeatable and applied in order:\n"
          "    invert=A gray=A hsl=H,S,L sepia=A or sepia=STRENGTH,FALLOFF,R,G,B\n"
-         "    bricon=BRIGHT,CONTRAST matrix=12 values lab=L,A,B,INVERT,DESAT\n"
+         "    bricon=BRIGHT,CONTRAST[,CENTER] matrix=12 values lab=L,A,B,INVERT,DESAT\n"
+         "    vcc=LOW_U,LOW_V,MID_U,MID_V,HIGH_U,HIGH_V,SAT,POWER,GAIN,OFFSET  measured Color Corrector\n"
+         "    vbal=R,G,B,TYPE(0 highlights 1 midtones 2 shadow)  vsat=AMOUNT,CENTER,HALFSPREAD,LOW,HIGH\n"
          "    cc=SAT,GAIN,OFFSET gradient=AMOUNT,COUNT,pos,r,g,b,...\n"
-         "    linearblur=ANGLE,AMOUNT radialblur=AMOUNT,CX,CY gblur=H,V threshold=T\n"
+         "    linearblur=ANGLE,AMOUNT radialblur=AMOUNT,CX,CY gblur=H,V threshold=T[,LEGACY]\n"
          "    curves=COUNTS,HOK,x,y,inX,inY,outX,outY,...  (VEGAS Color Curves; usually imported)\n"
-         "    seccc=ROT,SAT,GAMMA,GAIN,OFFSET,LO,HI,SMOOTH,HUEC,HUEW,HUES\n"
+         "    seccc=23 measured values (or ROT,SAT,GAMMA,GAIN,OFFSET,LO,HI,SMOOTH,HUEC,HUEW,HUES)\n"
          "    newspaper=TYPE,DOTSIZE  film2=GRAIN,TINT,R,G,B,GRAY  (dotsize 0..1)\n"
          "    lightrays=X,Y,R,G,B,SENS,STRENGTH,BOUND,RX,RY,FEATHER,BLEND,NOISE\n"
          "    border=TYPE,SIZE,ANGLE,R,G,B,A  bumpmap=TYPE,INTENSITY,FOCUS,AMBIENCE,SHINE,HEIGHT,CHANNEL,WHITEHIGH,SX,SY,SZ,DX,DY\n"
