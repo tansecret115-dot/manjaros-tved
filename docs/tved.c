@@ -222,14 +222,23 @@ enum {
 enum {
     VKF_AMOUNT, VKF_AMOUNT1, VKF_ANGLE, VKF_HUE, VKF_SAT, VKF_LUM,
     VKF_CX, VKF_CY, VKF_BRIGHT, VKF_CONTRAST,
-    VKF_P0, VKF_P1, VKF_P2, VKF_P3, VKF_P4
+    VKF_P0, VKF_P1, VKF_P2, VKF_P3, VKF_P4,
+    VKF_P5, VKF_P6, VKF_P7, VKF_P8, VKF_P9, VKF_P10, VKF_P11,
+    VKF_P12, VKF_P13, VKF_P14, VKF_P15, VKF_P16, VKF_P17, VKF_P18,
+    VKF_P19, VKF_P20, VKF_P21, VKF_P22, VKF_P23,
+    VKF_BCENTER, VKF_A, VKF_B, VKF_DESAT
 };
+#define VKF_MAXP 24
 
 typedef struct { int field, n; double t[16], v[16]; } VFxKey;
+typedef struct { int field, n; double *t, *v; } VFxTrack;
+typedef struct { int nk; VFxTrack k[VKF_MAXP + 16]; } VLegacyAnim;
 
 typedef struct {
     int type;
     double p[FX_MAXP];
+    double p2[FX_MAXP];              /* end values for a linear tween */
+    int tween;
     int ip[4];
     float mtx[12];
     int nstops;
@@ -284,6 +293,7 @@ typedef struct {
     int fadein_curve, fadeout_curve;   /* Vegas fade curves (1 linear, 2 fast, -2 slow, 4 smooth, -4 sharp) */
     int chorus, flanger, phaser;
     int has_win, has_win2; double win[5], win2[5], wint;   /* Pan/Crop window: cx cy w h rot(deg) */
+    double fx_off, fx_dur; int has_fxspan;   /* linear tween time base for fxtween effects */
     int srcw, srch;                  /* the pixel frame win is measured in (default: the media's size) */
     char color[64];                  /* color / noise base / text color */
     char text[1024]; char font[256]; int text_align, text_valign; double size; int has_tx, has_ty; double tx, ty;
@@ -1016,6 +1026,40 @@ static int fx_parse(Project *P, int ln, Clip *c, const char *s)
     return 1;
 }
 
+/* fxtween="name:start-params|name:end-params" - one effect linearly interpolated
+ * across its clip from the start parameters to the end parameters. */
+static int fx_parse_tween(Project *P, int ln, Clip *c, const char *s)
+{
+    char b1[2048], b2[2048];
+    const char *bar = strchr(s, '|');
+    if (!bar || bar == s || !bar[1]) { perr(P, ln, "fxtween needs start|end effects: '%s'", s); return 0; }
+    size_t n1 = (size_t)(bar - s), n2 = strlen(bar + 1);
+    if (n1 >= sizeof b1 || n2 >= sizeof b2) { perr(P, ln, "fxtween is too long"); return 0; }
+    memcpy(b1, s, n1); b1[n1] = 0;
+    memcpy(b2, bar + 1, n2 + 1);
+    if (!fx_parse(P, ln, c, b1)) return 0;
+    int idx = c->nfx - 1;
+    Clip tmp;
+    memset(&tmp, 0, sizeof tmp);
+    tmp.kind = K_VIDEO;
+    if (!fx_parse(P, ln, &tmp, b2) || tmp.nfx != 1) {
+        c->nfx = idx;
+        free(tmp.fx);
+        return 0;
+    }
+    Fx *es = &c->fx[idx], *ee = &tmp.fx[0];
+    if (es->type != ee->type) {
+        perr(P, ln, "fxtween start/end effect types differ: '%s'", s);
+        c->nfx = idx;
+        free(tmp.fx);
+        return 0;
+    }
+    memcpy(es->p2, ee->p, sizeof es->p2);
+    es->tween = 1;
+    free(tmp.fx);
+    return 1;
+}
+
 static int parse_key_list(const char *s, double *t, double *v, int *np)
 {
     char buf[4096];
@@ -1265,6 +1309,10 @@ static void parse_clip(Project *P, int ln, char **t, int n)
             applies = vis;
             ok = fx_parse(P, ln, &c, v);
         }
+        else if (!strcmp(k, "fxtween")) {
+            applies = vis;
+            ok = fx_parse_tween(P, ln, &c, v);
+        }
         else if (!strcmp(k, "sepia") || !strcmp(k, "lab") || !strcmp(k, "labadjust") ||
                  !strcmp(k, "seccc") || !strcmp(k, "colorcorrectorsecondary") ||
                  !strcmp(k, "cc") || !strcmp(k, "colorcorrector") ||
@@ -1288,6 +1336,13 @@ static void parse_clip(Project *P, int ln, char **t, int n)
         }
         else if (!strcmp(k, "win")) { applies = kind == K_VIDEO; ok = parse_list(v, c.win, 4, 5) > 0; c.has_win = ok; }
         else if (!strcmp(k, "win2")) { applies = kind == K_VIDEO; ok = parse_list(v, c.win2, 4, 5) > 0; c.has_win2 = ok; }
+        else if (!strcmp(k, "fxspan")) {
+            applies = vis;
+            double sv[2];
+            int cnt = parse_list(v, sv, 2, 2);
+            ok = cnt == 2 && sv[1] > 1e-9;
+            if (ok) { c.fx_off = sv[0]; c.fx_dur = sv[1]; c.has_fxspan = 1; }
+        }
         else if (!strcmp(k, "src")) {
             applies = kind == K_VIDEO; char xx;
             ok = sscanf(v, "%d%c%d", &c.srcw, &xx, &c.srch) == 3 && (xx == 'x' || xx == 'X') && c.srcw >= 2 && c.srch >= 2;
@@ -2140,6 +2195,20 @@ static int fx_is_point(const Fx *f)
         return 0;
     default: return 0;
     }
+}
+
+/* A linearly tweened parameter as an ffmpeg expression in local clip time T. */
+static void fx_param_expr(char *b, size_t n, const Fx *f, int k, double tofs, double len)
+{
+    double p0 = f->p[k], p1 = f->tween ? f->p2[k] : p0;
+    if (!f->tween || fabs(p1 - p0) < 1e-15) snprintf(b, n, "%.12g", p0);
+    else snprintf(b, n, "(%.12g+(%.12g)*min(1,max(0,(T+%.12g)/%.12g)))",
+                  p0, p1 - p0, tofs, len > 1e-9 ? len : 1.0);
+}
+
+static int fx_param_expr_var(const Fx *f, int k)
+{
+    return f->tween && fabs(f->p2[k] - f->p[k]) >= 1e-15;
 }
 
 static void fx_clamp3(double c[3])
@@ -3006,78 +3075,199 @@ static void grad_chan_expr(Str *b, int n, const double *v, const char *tc)
 /* VEGAS's measured geometry for Swirl, Pinch/Punch and Spherize (the
  * 0.2.6 warp pass in SandBox, itself measured on VEGAS renders), plus the
  * Wave displacement.  geq keeps the subpixel sampling of the original. */
-static void fx_geq_pinch(Str *f, const Fx *e, int w, int h)
+static void fx_geq_pinch(Str *f, const Fx *e, int w, int h, double tofs, double ptofs, double plen)
 {
-    double a = fx_clamp(e->p[0], -1, 1);
-    double sx = fx_clamp(e->p[3], 0, 1), sy = fx_clamp(e->p[4], 0, 1);
-    double cix = trunc(e->p[1] * w), ciy = trunc(e->p[2] * h);
-    double rx = (sx + 1e-4) * w / 2, ry = (sy + 1e-4) * h / 2;
+    (void)tofs;
+    if (!e->tween) {
+        double a = fx_clamp(e->p[0], -1, 1);
+        double sx = fx_clamp(e->p[3], 0, 1), sy = fx_clamp(e->p[4], 0, 1);
+        double cix = trunc(e->p[1] * w), ciy = trunc(e->p[2] * h);
+        double rx = (sx + 1e-4) * w / 2, ry = (sy + 1e-4) * h / 2;
+        Str r = {0};
+        sa(&r, "hypot((X-%.9g)/%.9g,(Y-%.9g)/%.9g)", cix, rx, ciy, ry);
+        sa(f, ",format=yuva444p16le,geq='if(lt(%s,1),"
+              "p(%.9g+(X-%.9g)*(1-(cos(PI*%s)+1)*%.9g*0.4),"
+              "%.9g+(Y-%.9g)*(1-(cos(PI*%s)+1)*%.9g*0.4)),"
+              "p(X,Y))':a='alpha(X,Y)',format=yuva420p",
+           r.s, cix, cix, r.s, a, ciy, ciy, r.s, a);
+        sfree(&r);
+        return;
+    }
+    double a0 = fx_clamp(e->p[0], -1, 1);
+    double a1 = fx_clamp(e->tween ? e->p2[0] : e->p[0], -1, 1);
+    if (fabs(a0) <= 0.0001 && fabs(a1) <= 0.0001) return;
+    char ps[5][220];
+    for (int k = 0; k < 5; k++) fx_param_expr(ps[k], sizeof ps[k], e, k, ptofs, plen);
+    char a[320], cix[480], ciy[480], rx[480], ry[480];
+    snprintf(a, sizeof a, "clip(%s,-1,1)", ps[0]);
+    if (!fx_param_expr_var(e, 1))
+        snprintf(cix, sizeof cix, "%.9g", trunc(e->p[1] * w));
+    else snprintf(cix, sizeof cix, "trunc((%s)*%d)", ps[1], w);
+    if (!fx_param_expr_var(e, 2))
+        snprintf(ciy, sizeof ciy, "%.9g", trunc(e->p[2] * h));
+    else snprintf(ciy, sizeof ciy, "trunc((%s)*%d)", ps[2], h);
+    if (!fx_param_expr_var(e, 3))
+        snprintf(rx, sizeof rx, "%.9g", (fx_clamp(e->p[3], 0, 1) + 1e-4) * w / 2);
+    else snprintf(rx, sizeof rx, "((clip(%s,0,1)+1e-4)*%d/2)", ps[3], w);
+    if (!fx_param_expr_var(e, 4))
+        snprintf(ry, sizeof ry, "%.9g", (fx_clamp(e->p[4], 0, 1) + 1e-4) * h / 2);
+    else snprintf(ry, sizeof ry, "((clip(%s,0,1)+1e-4)*%d/2)", ps[4], h);
     Str r = {0};
-    sa(&r, "hypot((X-%.9g)/%.9g,(Y-%.9g)/%.9g)", cix, rx, ciy, ry);
-    /* VEGAS Pinch/Punch (0.2.6): the same cos(pi r) falloff as Spherize,
-     * with a narrower 0.4 reach. Positive punches, negative pinches. */
+    sa(&r, "hypot((X-(%s))/%s,(Y-(%s))/%s)", cix, rx, ciy, ry);
     sa(f, ",format=yuva444p16le,geq='if(lt(%s,1),"
-          "p(%.9g+(X-%.9g)*(1-(cos(PI*%s)+1)*%.9g*0.4),"
-          "%.9g+(Y-%.9g)*(1-(cos(PI*%s)+1)*%.9g*0.4)),"
+          "p((%s)+(X-(%s))*(1-(cos(PI*%s)+1)*(%s)*0.4),"
+          "(%s)+(Y-(%s))*(1-(cos(PI*%s)+1)*(%s)*0.4)),"
           "p(X,Y))':a='alpha(X,Y)',format=yuva420p",
        r.s, cix, cix, r.s, a, ciy, ciy, r.s, a);
     sfree(&r);
 }
 
-static void fx_geq_spherize(Str *f, const Fx *e, int w, int h)
+static void fx_geq_spherize(Str *f, const Fx *e, int w, int h, double tofs, double ptofs, double plen)
 {
-    double a = fx_clamp(e->p[0], -1, 1);
-    double sx = fx_clamp(e->p[3], 0, 1), sy = fx_clamp(e->p[4], 0, 1);
-    double cix = trunc(e->p[1] * w), ciy = trunc(e->p[2] * h);
-    double rx = (sx + 1e-4) * w / 2, ry = (sy + 1e-4) * h / 2;
+    (void)tofs;
+    if (!e->tween) {
+        double a = fx_clamp(e->p[0], -1, 1);
+        double sx = fx_clamp(e->p[3], 0, 1), sy = fx_clamp(e->p[4], 0, 1);
+        double cix = trunc(e->p[1] * w), ciy = trunc(e->p[2] * h);
+        double rx = (sx + 1e-4) * w / 2, ry = (sy + 1e-4) * h / 2;
+        Str r = {0};
+        sa(&r, "hypot((X-%.9g)/%.9g,(Y-%.9g)/%.9g)", cix, rx, ciy, ry);
+        sa(f, ",format=yuva444p16le,geq='if(lt(%s,1),"
+              "p(%.9g+(X-%.9g)*(1-cos(%s*PI*0.5)*%.9g*0.8),"
+              "%.9g+(Y-%.9g)*(1-cos(%s*PI*0.5)*%.9g*0.8)),"
+              "p(X,Y))':a='alpha(X,Y)',format=yuva420p",
+           r.s, cix, cix, r.s, a, ciy, ciy, r.s, a);
+        sfree(&r);
+        return;
+    }
+    double a0 = fx_clamp(e->p[0], -1, 1);
+    double a1 = fx_clamp(e->tween ? e->p2[0] : e->p[0], -1, 1);
+    if (fabs(a0) <= 0.0001 && fabs(a1) <= 0.0001) return;
+    char ps[5][220];
+    for (int k = 0; k < 5; k++) fx_param_expr(ps[k], sizeof ps[k], e, k, ptofs, plen);
+    char a[320], cix[480], ciy[480], rx[480], ry[480];
+    snprintf(a, sizeof a, "clip(%s,-1,1)", ps[0]);
+    if (!fx_param_expr_var(e, 1))
+        snprintf(cix, sizeof cix, "%.9g", trunc(e->p[1] * w));
+    else snprintf(cix, sizeof cix, "trunc((%s)*%d)", ps[1], w);
+    if (!fx_param_expr_var(e, 2))
+        snprintf(ciy, sizeof ciy, "%.9g", trunc(e->p[2] * h));
+    else snprintf(ciy, sizeof ciy, "trunc((%s)*%d)", ps[2], h);
+    if (!fx_param_expr_var(e, 3))
+        snprintf(rx, sizeof rx, "%.9g", (fx_clamp(e->p[3], 0, 1) + 1e-4) * w / 2);
+    else snprintf(rx, sizeof rx, "((clip(%s,0,1)+1e-4)*%d/2)", ps[3], w);
+    if (!fx_param_expr_var(e, 4))
+        snprintf(ry, sizeof ry, "%.9g", (fx_clamp(e->p[4], 0, 1) + 1e-4) * h / 2);
+    else snprintf(ry, sizeof ry, "((clip(%s,0,1)+1e-4)*%d/2)", ps[4], h);
     Str r = {0};
-    sa(&r, "hypot((X-%.9g)/%.9g,(Y-%.9g)/%.9g)", cix, rx, ciy, ry);
-    /* VEGAS Spherize (0.2.6): cos(pi r / 2) falloff, reach 0.8. */
+    sa(&r, "hypot((X-(%s))/%s,(Y-(%s))/%s)", cix, rx, ciy, ry);
     sa(f, ",format=yuva444p16le,geq='if(lt(%s,1),"
-          "p(%.9g+(X-%.9g)*(1-cos(%s*PI*0.5)*%.9g*0.8),"
-          "%.9g+(Y-%.9g)*(1-cos(%s*PI*0.5)*%.9g*0.8)),"
+          "p((%s)+(X-(%s))*(1-cos(%s*PI*0.5)*(%s)*0.8),"
+          "(%s)+(Y-(%s))*(1-cos(%s*PI*0.5)*(%s)*0.8)),"
           "p(X,Y))':a='alpha(X,Y)',format=yuva420p",
        r.s, cix, cix, r.s, a, ciy, ciy, r.s, a);
     sfree(&r);
 }
 
-static void fx_geq_swirl(Str *f, const Fx *e, int w, int h)
+static void fx_geq_swirl(Str *f, const Fx *e, int w, int h, double tofs, double ptofs, double plen)
 {
-    double a = fx_clamp(e->p[0], -1, 1);
-    double sx = fx_clamp(e->p[3], 0, 1), sy = fx_clamp(e->p[4], 0, 1);
+    (void)tofs;
+    if (!e->tween) {
+        double a = fx_clamp(e->p[0], -1, 1);
+        double sx = fx_clamp(e->p[3], 0, 1), sy = fx_clamp(e->p[4], 0, 1);
+        double cx = 0.5 + e->p[1], cy = 0.5 + e->p[2];
+        double cix = trunc(cx * w), ciy = trunc(cy * h);
+        double rx = (sx + 1e-4) * w / 2, ry = (sy + 1e-4) * h / 2;
+        int pw = e->p[5] != 0 ? 1 : 2;
+        Str dx = {0}, dy = {0}, r = {0}, t = {0};
+        sa(&dx, "(X-%.9g)/%.9g", cix, rx);
+        sa(&dy, "(Y-%.9g)/%.9g", ciy, ry);
+        sa(&r, "hypot(%s,%s)", dx.s, dy.s);
+        sa(&t, "15*%.9g*pow(1-%s,%d)", a, r.s, pw);
+        sa(f, ",format=yuva444p16le,geq='if(lt(%s,1)*gt(%s,1e-9),"
+              "p(%.9g+(cos(%s)*%s+sin(%s)*%s)*%.9g,"
+              "%.9g+(cos(%s)*%s-sin(%s)*%s)*%.9g),"
+              "p(X,Y))':a='alpha(X,Y)',format=yuva420p",
+           r.s, r.s, cix, t.s, dx.s, t.s, dy.s, rx,
+           ciy, t.s, dy.s, t.s, dx.s, ry);
+        sfree(&dx); sfree(&dy); sfree(&r); sfree(&t);
+        return;
+    }
+    double a0 = fx_clamp(e->p[0], -1, 1);
+    double a1 = fx_clamp(e->tween ? e->p2[0] : e->p[0], -1, 1);
+    if (fabs(a0) <= 0.0001 && fabs(a1) <= 0.0001) return;
+    char ps[5][220];
+    for (int k = 0; k < 5; k++) fx_param_expr(ps[k], sizeof ps[k], e, k, ptofs, plen);
+    char a[320], sx[320], sy[320], cx[420], cy[420], cix[520], ciy[520], rx[520], ry[520];
+    snprintf(a, sizeof a, "clip(%s,-1,1)", ps[0]);
+    snprintf(sx, sizeof sx, "clip(%s,0,1)", ps[3]);
+    snprintf(sy, sizeof sy, "clip(%s,0,1)", ps[4]);
     /* Legacy VEGAS center is the distance from the frame's middle, down positive. */
-    double cx = 0.5 + e->p[1], cy = 0.5 + e->p[2];
-    double cix = trunc(cx * w), ciy = trunc(cy * h);
-    double rx = (sx + 1e-4) * w / 2, ry = (sy + 1e-4) * h / 2;
+    snprintf(cx, sizeof cx, "(0.5+(%s))", ps[1]);
+    snprintf(cy, sizeof cy, "(0.5+(%s))", ps[2]);
+    if (!fx_param_expr_var(e, 1)) snprintf(cix, sizeof cix, "%.9g", trunc((0.5 + e->p[1]) * w));
+    else snprintf(cix, sizeof cix, "trunc((%s)*%d)", cx, w);
+    if (!fx_param_expr_var(e, 2)) snprintf(ciy, sizeof ciy, "%.9g", trunc((0.5 + e->p[2]) * h));
+    else snprintf(ciy, sizeof ciy, "trunc((%s)*%d)", cy, h);
+    if (!fx_param_expr_var(e, 3)) snprintf(rx, sizeof rx, "%.9g", (fx_clamp(e->p[3], 0, 1) + 1e-4) * w / 2);
+    else snprintf(rx, sizeof rx, "((clip(%s,0,1)+1e-4)*%d/2)", ps[3], w);
+    if (!fx_param_expr_var(e, 4)) snprintf(ry, sizeof ry, "%.9g", (fx_clamp(e->p[4], 0, 1) + 1e-4) * h / 2);
+    else snprintf(ry, sizeof ry, "((clip(%s,0,1)+1e-4)*%d/2)", ps[4], h);
     int pw = e->p[5] != 0 ? 1 : 2;
     Str dx = {0}, dy = {0}, r = {0}, t = {0};
-    sa(&dx, "(X-%.9g)/%.9g", cix, rx);
-    sa(&dy, "(Y-%.9g)/%.9g", ciy, ry);
+    sa(&dx, "(X-(%s))/%s", cix, rx);
+    sa(&dy, "(Y-(%s))/%s", ciy, ry);
     sa(&r, "hypot(%s,%s)", dx.s, dy.s);
-    sa(&t, "15*%.9g*pow(1-%s,%d)", a, r.s, pw);
+    sa(&t, "15*(%s)*pow(1-%s,%d)", a, r.s, pw);
     sa(f, ",format=yuva444p16le,geq='if(lt(%s,1)*gt(%s,1e-9),"
-          "p(%.9g+(cos(%s)*%s+sin(%s)*%s)*%.9g,"
-          "%.9g+(cos(%s)*%s-sin(%s)*%s)*%.9g),"
+          "p((%s)+(cos(%s)*%s+sin(%s)*%s)*%s,"
+          "(%s)+(cos(%s)*%s-sin(%s)*%s)*%s),"
           "p(X,Y))':a='alpha(X,Y)',format=yuva420p",
        r.s, r.s, cix, t.s, dx.s, t.s, dy.s, rx,
        ciy, t.s, dy.s, t.s, dx.s, ry);
     sfree(&dx); sfree(&dy); sfree(&r); sfree(&t);
 }
 
-static void fx_geq_wave(Str *f, const Fx *e, int w, int h, double tofs)
+static int fx_wave_flat(const Fx *e)
 {
-    double hs = e->p[0], hf = e->p[1], ha = e->p[2], hp = e->p[3];
-    double vs = e->p[4], vf = e->p[5], va = e->p[6], vp = e->p[7];
+    return (fabs(e->p[1]) < 1e-6 || fabs(e->p[2]) < 1e-9) &&
+           (fabs(e->p[5]) < 1e-6 || fabs(e->p[6]) < 1e-9);
+}
+
+static void fx_geq_wave(Str *f, const Fx *e, int w, int h, double tofs, double ptofs, double plen)
+{
     int separate = e->p[8] != 0, noclip = e->p[9] != 0;
-    Str he = {0}, ve = {0};
+    if (!e->tween) {
+        double hs = e->p[0], hf = e->p[1], ha = e->p[2], hp = e->p[3];
+        double vs = e->p[4], vf = e->p[5], va = e->p[6], vp = e->p[7];
+        Str he = {0}, ve = {0};
+        if (noclip) sa(f, ",drawbox=t=1");
+        sa(f, ",format=yuva444p16le");
+        sa(&he, "sin(Y*(3.141*%.9g/%.9g)+(5*%.9g*(T+%.9g)+%.9g))*(%.9g*%.9g)",
+           hf, (double)h, hs, tofs, hp, (double)w, ha);
+        sa(&ve, "sin(X*(3.141*%.9g/%.9g)+(5*%.9g*(T+%.9g)+%.9g))*(%.9g*%.9g)",
+           vf, (double)w, vs, tofs, vp, (double)h, va);
+        if (separate) {
+            sa(f, ",geq='p(X+(%s),Y)':a='alpha(X,Y)'", he.s);
+            sa(f, ",geq='p(X,Y+(%s))':a='alpha(X,Y)'", ve.s);
+        } else {
+            sa(f, ",geq='p(X+(%s),Y+(%s))':a='alpha(X,Y)'", he.s, ve.s);
+        }
+        sa(f, ",format=yuva420p");
+        sfree(&he); sfree(&ve);
+        return;
+    }
     if (noclip) sa(f, ",drawbox=t=1");
     sa(f, ",format=yuva444p16le");
+    char ps[8][220];
+    for (int k = 0; k < 8; k++) fx_param_expr(ps[k], sizeof ps[k], e, k, ptofs, plen);
+    Str he = {0}, ve = {0};
     /* VEGAS Wave's measured packing: pi (3.141) per half-wave, amplitude as
      * a share of the frame (width for vertical waves, height for horizontal). */
-    sa(&he, "sin(Y*(3.141*%.9g/%.9g)+(5*%.9g*(T+%.9g)+%.9g))*(%.9g*%.9g)",
-       hf, (double)h, hs, tofs, hp, (double)w, ha);
-    sa(&ve, "sin(X*(3.141*%.9g/%.9g)+(5*%.9g*(T+%.9g)+%.9g))*(%.9g*%.9g)",
-       vf, (double)w, vs, tofs, vp, (double)h, va);
+    sa(&he, "sin(Y*(3.141*(%s)/%.9g)+(5*(%s)*(T+%.9g)+(%s)))*(%.9g*(%s))",
+       ps[1], (double)h, ps[0], tofs, ps[3], (double)w, ps[2]);
+    sa(&ve, "sin(X*(3.141*(%s)/%.9g)+(5*(%s)*(T+%.9g)+(%s)))*(%.9g*(%s))",
+       ps[5], (double)w, ps[4], tofs, ps[7], (double)h, ps[6]);
     if (separate) {
         sa(f, ",geq='p(X+(%s),Y)':a='alpha(X,Y)'", he.s);
         sa(f, ",geq='p(X,Y+(%s))':a='alpha(X,Y)'", ve.s);
@@ -3554,22 +3744,30 @@ static void tv_color_channel_expr(Str *out, int ch, int w, int h, double tofs,
     ep_free(&ep, rounded);
 }
 
-static void tv_u_expr(Str *out, double amp, int w)
+static void tv_u_expr(Str *out, const char *amp, int w)
 {
     sa(out, "((st(0,(lum(X,Y+1)-32768)/4096)*0)+"
             "(st(1,(lum(X,Y)-32768)/4096)*0)+"
-            "(st(2,X-%.12g*(ld(0)+(ld(1)-ld(0))*X/%.12g))*0)+"
+            "(st(2,X-(%s)*(ld(0)+(ld(1)-ld(0))*X/%.12g))*0)+"
             "((ld(2)-%.12g*floor(ld(2)/%.12g))))",
        amp, (double)w, (double)w, (double)w);
 }
 
-static void fx_geq_tv(Str *f, const Fx *e, int w, int h, double fps, double tofs, int lbl, int idx)
+static void fx_geq_tv(Str *f, const Fx *e, int w, int h, double fps, double tofs, int lbl, int idx, double ptofs, double plen)
 {
     double z = fx_clamp(e->p[0], 1, 4);          /* legacy Detail zoom is stored as size 1..4 */
     double grill = fx_clamp(e->p[1], 0, 1), lines = fx_clamp(e->p[2], 0, 1);
     double lineSync = fx_clamp(e->p[3], 0, 1), vertical = fx_clamp(e->p[4], 0, 1);
     double scan = fx_clamp(e->p[5], 0, 1), glow = fx_clamp(e->p[6], 0, 1), snow = fx_clamp(e->p[7], 0, 1);
-    if (!grill && !lines && lineSync == 1 && vertical == 1 && !scan && !glow && !snow) return;
+    double ls1 = fx_clamp(e->tween ? e->p2[3] : e->p[3], 0, 1);
+    if (!grill && !lines && lineSync == 1 && ls1 == 1 && vertical == 1 && !scan && !glow && !snow) return;
+    int tween_ls = e->tween && fabs(ls1 - lineSync) > 1e-15;
+    char p1s[512];
+    if (tween_ls) {
+        char ls[240];
+        fx_param_expr(ls, sizeof ls, e, 3, ptofs, plen);
+        snprintf(p1s, sizeof p1s, "((1-clip(%s,0,1))*%.9g)", ls, 0.3255 * w);
+    } else snprintf(p1s, sizeof p1s, "%.12g", (1.0 - lineSync) * 0.3255 * w);
     double p1 = (1.0 - lineSync) * 0.3255 * w;
     double p2 = 4.567 / (h * z);
     double steep = ((1920.0 / w) * h) / 1080.0;
@@ -3591,7 +3789,7 @@ static void fx_geq_tv(Str *f, const Fx *e, int w, int h, double fps, double tofs
         snprintf(sfx, sizeof sfx, "tv%d", i);
         fx_label(T[i], sizeof T[i], lbl, idx, sfx);
     }
-    int have_tear = p1 > 1e-9;
+    int have_tear = tween_ls ? (lineSync < 1.0 - 1e-9 || ls1 < 1.0 - 1e-9) : p1 > 1e-9;
     int have_roll = rollStep > 1e-12;
     if (have_tear) {
         Str tear = {0}, u = {0}, xexpr = {0}, fexpr = {0}, dexpr = {0}, yexpr = {0};
@@ -3601,7 +3799,7 @@ static void fx_geq_tv(Str *f, const Fx *e, int w, int h, double fps, double tofs
            h + 1, fps, tear.s, T[2]);
         sa(f, "[%s]scale=%d:%d:flags=neighbor,format=gray16le,split=3[%s][%s][%s];",
            T[2], w, h + 1, T[3], T[4], T[5]);
-        tv_u_expr(&u, p1, w);
+        tv_u_expr(&u, p1s, w);
         sa(&xexpr, "(st(3,%s)*0)+floor(ld(3))", u.s);
         sa(&fexpr, "(st(3,%s)*0)+clip(65535*(ld(3)-floor(ld(3))),0,65535)", u.s);
         sa(f, "[%s]format=gray16le,geq=lum='%s'[%s];", T[3], xexpr.s, T[6]);
@@ -3615,8 +3813,8 @@ static void fx_geq_tv(Str *f, const Fx *e, int w, int h, double fps, double tofs
         sa(f, "[%s]format=gray16le,geq=lum='%s'[%s];", T[4], fexpr.s, T[11]);
         sa(f, "[%s]crop=%d:%d:0:0,format=gray,format=rgba[%s];", T[11], w, h, T[12]);
         sa(&dexpr, "(st(0,(lum(X,Y+1)-32768)/4096)*0)+(st(1,(lum(X,Y)-32768)/4096)*0)+"
-                   "clip(65535*max(0,1-0.18*max(0,abs(ld(1)-ld(0))*%.12g-3.4)),0,65535)",
-           p1 * steep);
+                   "clip(65535*max(0,1-0.18*max(0,abs(ld(1)-ld(0))*(%s)*%.12g-3.4)),0,65535)",
+           p1s, steep);
         sa(f, "[%s]format=gray16le,geq=lum='%s'[%s];", T[5], dexpr.s, T[13]);
         sa(f, "[%s]crop=%d:%d:0:0,format=gray,format=rgba[%s];", T[13], w, h, T[14]);
         sa(f, "[%s][%s][%s]remap=fill=black:format=color,format=rgba[%s];", T[0], T[7], T[9], T[15]);
@@ -4087,18 +4285,52 @@ static void fx_sec_mask_expr(Str *out, const Fx *f)
     ep_free(&ep, e);
 }
 
-static void effects(Str *f, Project *P, Clip *c, int w, int h, const char *workdir, int lbl, double tofs)
+static void effects(Str *f, Project *P, Clip *c, int w, int h, const char *workdir, int lbl, double tofs, long N)
 {
     int idx = 0;
+    double ptofs = tofs + (c->has_fxspan ? c->fx_off : 0.0);
+    double plen = c->has_fxspan ? c->fx_dur : c->len;
     for (int i = 0; i < c->nfx; ) {
         if (fx_is_point(&c->fx[i])) {
             int j = i;
             while (j < c->nfx && fx_is_point(&c->fx[j])) j++;
-            char path[2400];
-            if (fx_write_lut(workdir, &c->fx[i], j - i, path, sizeof path)) {
-                sa(f, ",format=rgba,lut3d=file=");
-                fesc(f, path);
-                sa(f, ":interp=tetrahedral");
+            int tween = 0;
+            for (int k = i; k < j; k++) if (c->fx[k].tween) tween = 1;
+            if (!tween) {
+                char path[2400];
+                if (fx_write_lut(workdir, &c->fx[i], j - i, path, sizeof path)) {
+                    sa(f, ",format=rgba,lut3d=file=");
+                    fesc(f, path);
+                    sa(f, ":interp=tetrahedral");
+                }
+            } else {
+                long nf = N > 0 ? N : lround(c->len * P->fps);
+                int nfx_run = j - i;
+                Fx *run = malloc(sizeof(Fx) * (size_t)nfx_run);
+                int wrote = 0;
+                if (run) {
+                    for (long n = 0; n < nf; n++) {
+                        double t = ptofs + (double)n / P->fps;
+                        double u = plen > 1e-9 ? fx_clamp(t / plen, 0, 1) : 1.0;
+                        for (int k = 0; k < nfx_run; k++) {
+                            run[k] = c->fx[i + k];
+                            if (run[k].tween) {
+                                for (int q = 0; q < FX_MAXP; q++)
+                                    run[k].p[q] = c->fx[i + k].p[q] +
+                                        (c->fx[i + k].p2[q] - c->fx[i + k].p[q]) * u;
+                                run[k].tween = 0;
+                            }
+                        }
+                        char path[2400];
+                        if (fx_write_lut(workdir, run, nfx_run, path, sizeof path)) {
+                            if (!wrote) { sa(f, ",format=rgba"); wrote = 1; }
+                            sa(f, ",lut3d=file=");
+                            fesc(f, path);
+                            sa(f, ":interp=tetrahedral:enable='eq(n,%ld)'", n);
+                        }
+                    }
+                    free(run);
+                }
             }
             i = j;
             continue;
@@ -4159,7 +4391,7 @@ static void effects(Str *f, Project *P, Clip *c, int w, int h, const char *workd
             break;
         }
         case FXE_TV:
-            fx_geq_tv(f, e, w, h, P->fps, tofs, lbl, idx);
+            fx_geq_tv(f, e, w, h, P->fps, tofs, lbl, idx, ptofs, plen);
             break;
         case FXE_WAVEV: {
             sa(f, "[%s];nullsrc=s=%dx%d:r=%g,format=gray16le,geq=lum='X'[%s];", l1, w, h, P->fps, l2);
@@ -4172,23 +4404,35 @@ static void effects(Str *f, Project *P, Clip *c, int w, int h, const char *workd
         case FXE_RIPPLE:
             fx_geq_ripple(f, e, tofs);
             break;
-        case FXE_PINCH:
-            if (fabs(e->p[0]) <= 0.0001) break;
-            fx_geq_pinch(f, e, w, h);
+        case FXE_PINCH: {
+            double a1 = e->tween ? e->p2[0] : e->p[0];
+            if (fabs(e->p[0]) <= 0.0001 && fabs(a1) <= 0.0001) break;
+            fx_geq_pinch(f, e, w, h, tofs, ptofs, plen);
             break;
-        case FXE_SPHERIZE:
-            if (fabs(e->p[0]) <= 0.0001) break;
-            fx_geq_spherize(f, e, w, h);
+        }
+        case FXE_SPHERIZE: {
+            double a1 = e->tween ? e->p2[0] : e->p[0];
+            if (fabs(e->p[0]) <= 0.0001 && fabs(a1) <= 0.0001) break;
+            fx_geq_spherize(f, e, w, h, tofs, ptofs, plen);
             break;
-        case FXE_SWIRL:
-            if (fabs(e->p[0]) <= 0.0001) break;
-            fx_geq_swirl(f, e, w, h);
+        }
+        case FXE_SWIRL: {
+            double a1 = e->tween ? e->p2[0] : e->p[0];
+            if (fabs(e->p[0]) <= 0.0001 && fabs(a1) <= 0.0001) break;
+            fx_geq_swirl(f, e, w, h, tofs, ptofs, plen);
             break;
-        case FXE_WAVE:
-            if ((fabs(e->p[1]) < 1e-6 || fabs(e->p[2]) < 1e-9) &&
-                (fabs(e->p[5]) < 1e-6 || fabs(e->p[6]) < 1e-9)) break;
-            fx_geq_wave(f, e, w, h, tofs);
+        }
+        case FXE_WAVE: {
+            int flat = fx_wave_flat(e);
+            if (flat && e->tween) {
+                Fx z = *e;
+                for (int k = 0; k < 8; k++) z.p[k] = e->p2[k];
+                flat = fx_wave_flat(&z);
+            }
+            if (flat) break;
+            fx_geq_wave(f, e, w, h, tofs, ptofs, plen);
             break;
+        }
         case FXE_DEFORM:
         case FXE_RADIALPIXELATE: {
             if (fabs(e->p[0]) <= 0.0001) break;
@@ -4921,6 +5165,12 @@ static void video_chain(Str *f, Project *P, const Opt *o, Clip *c, double in, do
                         double skip, int *outw, int *outh, int *ox, int *oy, int lbl, const char *workdir)
 {
     double rx = (double)o->W / P->W, ry = (double)o->H / P->H, fps = P->fps;
+    double fx_tofs = skip;
+    for (int k = 0; k < c->nfx; k++)
+        if (c->fx[k].tween) {
+            fx_tofs += (double)lround(c->start * fps) / fps - c->start;
+            break;
+        }
     int RW = even((c->w ? c->w : P->W) * rx), RH = even((c->h ? c->h : P->H) * ry);
     int Sw, Sh;
     /* Start from this piece's first kept frame, not from the file's absolute timestamp: some
@@ -4980,7 +5230,7 @@ static void video_chain(Str *f, Project *P, const Opt *o, Clip *c, double in, do
                 lerp(&ye, fcy0 - chh / 2.0, fcy1 - chh / 2.0, skip, T);
                 sa(f, ",crop=w=%d:h=%d:x='%s':y='%s',scale=%d:%d,setsar=1", cw, chh, xe.s, ye.s, Sw, Sh);
                 sfree(&xe); sfree(&ye);
-                effects(f, P, c, Sw, Sh, workdir, lbl, skip);
+                effects(f, P, c, Sw, Sh, workdir, lbl, fx_tofs, N);
                 *ox = (int)lround(c->x * rx + RW / 2.0 - Sw / 2.0);
                 *oy = (int)lround(c->y * ry + RH / 2.0 - Sh / 2.0);
             } else {
@@ -5069,7 +5319,7 @@ static void video_chain(Str *f, Project *P, const Opt *o, Clip *c, double in, do
         if (c->flip & 1) sa(f, ",hflip");
         if (c->flip & 2) sa(f, ",vflip");
     }
-    effects(f, P, c, Sw, Sh, workdir, lbl, skip);
+    effects(f, P, c, Sw, Sh, workdir, lbl, fx_tofs, N);
     if (c->opacity < 1) sa(f, ",format=rgba,colorchannelmixer=aa=%.4f", c->opacity);
     fade_mask(f, P, c, Sw, Sh, workdir, lbl, skip, N);
     *ox = (int)lround(c->x * rx + RW / 2.0 - Sw / 2.0);
@@ -5188,7 +5438,7 @@ static void build_graph(Project *P, const Opt *o, Clip **vis, int nvis, double t
             fesc(f, col);
             sa(f, ":s=%dx%d:r=%g:d=%.6f", w, h, P->fps, blended ? D : nd);
             if (c->kind == K_NOISE) sa(f, ",noise=alls=90:allf=t");
-            effects(f, P, c, w, h, workdir, L, 0);
+            effects(f, P, c, w, h, workdir, L, 0, N);
             double skip2 = t0 > c->start ? t0 - c->start : 0;
             fade_mask(f, P, c, w, h, workdir, L, skip2, N);
             if (blended) sa(f, ",format=gbrp[l%d];\n", L);   /* blend in RGB: YUV maths tints colours */
@@ -5226,7 +5476,7 @@ static void build_graph(Project *P, const Opt *o, Clip **vis, int nvis, double t
             else if (c->text_valign == 2) sa(f, ":y=h-text_h");
             else sa(f, ":y=(h-text_h)/2");
             sa(f, ":borderw=%d:bordercolor=black", px_size / 14 > 1 ? px_size / 14 : 1);
-            effects(f, P, c, W, H, workdir, L, 0);
+            effects(f, P, c, W, H, workdir, L, 0, N);
             if (c->opacity < 1) sa(f, ",colorchannelmixer=aa=%.4f", c->opacity);
             double skip2 = t0 > c->start ? t0 - c->start : 0;
             fade_mask(f, P, c, W, H, workdir, L, skip2, N);
@@ -5255,7 +5505,7 @@ static void build_graph(Project *P, const Opt *o, Clip **vis, int nvis, double t
         gc.len = D;
         gc.speed = 1;
         gc.opacity = 1;
-        effects(f, P, &gc, W, H, workdir, 9000, 0);
+        effects(f, P, &gc, W, H, workdir, 9000, 0, 0);
     }
     sa(f, "[vout]");
 
@@ -6154,6 +6404,7 @@ typedef struct {
     char name[256];                  /* printable name */
     VFxKey key[6]; int nkey;
     VfxAnim *anim;                   /* full OFX parameter keyframes for generic sampling */
+    VLegacyAnim *lanim;              /* legacy DXT effect keyframes */
     double amount, hue, sat, lum, bright, contrast, bcenter, a, b;
     int invert; double desat;
     double angle, cx, cy;
@@ -6239,6 +6490,8 @@ typedef struct {
     char orig[512];
     VKey *pc; int npc, pcw, pch;
     VFx *fx; int nfx;
+    VFx *fx_end; /* parallel end-state effects for tweened clips */
+    double fx_off, fx_dur; int has_fxspan;
     int seq;                             /* file order, for stable sorts */
     int split_pc;                        /* pc was sampled for a keyframe segment */
     int trackfx_done;                    /* track effects were sampled into fx[] */
@@ -6400,10 +6653,13 @@ static void vfx_resample(VFx *v, double t_sec)
     *v = nv;
 }
 
-static void vfx_apply_key(VFx *v, const VFxKey *k, double t)
+static void vfx_set_field(VFx *v, int field, double x)
 {
-    double x = vfx_key_at(k, t);
-    switch (k->field) {
+    if (field >= VKF_P0 && field < VKF_P0 + VKF_MAXP) {
+        v->prm[field - VKF_P0] = x;
+        return;
+    }
+    switch (field) {
     case VKF_AMOUNT: v->amount = x; break;
     case VKF_AMOUNT1: v->prm[1] = x; break;
     case VKF_ANGLE: v->angle = x; break;
@@ -6414,12 +6670,92 @@ static void vfx_apply_key(VFx *v, const VFxKey *k, double t)
     case VKF_CY: v->cy = x; break;
     case VKF_BRIGHT: v->bright = x; break;
     case VKF_CONTRAST: v->contrast = x; break;
-    case VKF_P0: v->prm[0] = x; break;
-    case VKF_P1: v->prm[1] = x; break;
-    case VKF_P2: v->prm[2] = x; break;
-    case VKF_P3: v->prm[3] = x; break;
-    case VKF_P4: v->prm[4] = x; break;
+    case VKF_BCENTER: v->bcenter = x; break;
+    case VKF_A: v->a = x; break;
+    case VKF_B: v->b = x; break;
+    case VKF_DESAT: v->desat = x; break;
     }
+}
+
+static double vfx_get_field(const VFx *v, int field)
+{
+    if (field >= VKF_P0 && field < VKF_P0 + VKF_MAXP)
+        return v->prm[field - VKF_P0];
+    switch (field) {
+    case VKF_AMOUNT: return v->amount;
+    case VKF_AMOUNT1: return v->prm[1];
+    case VKF_ANGLE: return v->angle;
+    case VKF_HUE: return v->hue;
+    case VKF_SAT: return v->sat;
+    case VKF_LUM: return v->lum;
+    case VKF_CX: return v->cx;
+    case VKF_CY: return v->cy;
+    case VKF_BRIGHT: return v->bright;
+    case VKF_CONTRAST: return v->contrast;
+    case VKF_BCENTER: return v->bcenter;
+    case VKF_A: return v->a;
+    case VKF_B: return v->b;
+    case VKF_DESAT: return v->desat;
+    }
+    return 0;
+}
+
+static void vfx_apply_key(VFx *v, const VFxKey *k, double t)
+{
+    vfx_set_field(v, k->field, vfx_key_at(k, t));
+}
+
+static double vfx_track_at(const VFxTrack *k, double t_sec)
+{
+    if (!k || k->n <= 0) return 0;
+    double f = g_key_fps > 1e-6 ? g_key_fps : 25.0;
+    double t = t_sec * f;
+    if (t <= k->t[0]) return k->v[0];
+    if (t >= k->t[k->n - 1]) return k->v[k->n - 1];
+    int i = 0;
+    while (i + 1 < k->n && k->t[i + 1] < t) i++;
+    double d = k->t[i + 1] - k->t[i];
+    return d < 1e-9 ? k->v[i + 1] : k->v[i] + (k->v[i + 1] - k->v[i]) * ((t - k->t[i]) / d);
+}
+
+static void vfx_apply_legacy_anim(VFx *v, const VLegacyAnim *a, double t_sec)
+{
+    if (!v || !a) return;
+    for (int i = 0; i < a->nk; i++)
+        vfx_set_field(v, a->k[i].field, vfx_track_at(&a->k[i], t_sec));
+}
+
+static double vfx_rel_change(double a, double b)
+{
+    if (!isfinite(a) || !isfinite(b)) return 0;
+    double d = fabs(b - a), m = fmax(1.0, fmax(fabs(a), fabs(b)));
+    return d / m;
+}
+
+/* Largest relative parameter movement between t0 and t1 (seconds, relative to the event). */
+static double vfx_anim_change(const VFx *fx, double t0, double t1)
+{
+    double m = 0;
+    for (int q = 0; q < fx->nkey; q++) {
+        double a = vfx_key_at(&fx->key[q], t0), b = vfx_key_at(&fx->key[q], t1);
+        m = fmax(m, vfx_rel_change(a, b));
+    }
+    if (fx->lanim) {
+        const VLegacyAnim *la = fx->lanim;
+        for (int i = 0; i < la->nk; i++) {
+            double a = vfx_track_at(&la->k[i], t0), b = vfx_track_at(&la->k[i], t1);
+            m = fmax(m, vfx_rel_change(a, b));
+        }
+    }
+    if (fx->anim) {
+        const VfxAnim *a = fx->anim;
+        for (int i = 0; i < a->np; i++)
+            if (a->ps[i].nk > 1) {
+                double x = vfx_param_at(&a->ps[i], t0), y = vfx_param_at(&a->ps[i], t1);
+                m = fmax(m, vfx_rel_change(x, y));
+            }
+    }
+    return m;
 }
 
 /* Legacy DXT effect: header 0x38, preset name (UTF-16, byte length @0x34), then parameters. */
@@ -6461,6 +6797,136 @@ static const uint8_t *dxt_params(const uint8_t *b, size_t bl, size_t *len)
     }
     *len = bl - q;
     return b + q;
+}
+
+typedef struct { uint32_t t; const uint8_t *p; uint32_t len; } DxtRec;
+
+/* Legacy effects store one parameter block per keyframe.  Each record is a 0x1c header:
+ * u32 tag, u32 time in 100 ns ticks, four zero fields, u32 size, then the block. */
+static int dxt_records(const uint8_t *b, size_t bl, DxtRec *out, int max)
+{
+    size_t q = dxt_param_off(b, bl);
+    if (!q || q > bl) return 0;
+    size_t k = q + 8;
+    int found = 0;
+    for (; k + 0x1c <= bl; k += 4) {
+        if (rd32(b + k) != 0x1c) continue;
+        uint32_t S = rd32(b + k + 0x18);
+        if ((S == k - q || (k - q < 32 && S >= 8 && S <= 64)) && k + 0x1c + S <= bl) {
+            found = 1;
+            break;
+        }
+    }
+    if (!found) return 0;
+    int n = 0;
+    while (n < max && k + 0x1c <= bl && rd32(b + k) == 0x1c) {
+        uint32_t S = rd32(b + k + 0x18);
+        if (S < 8 || k + 0x1c + (size_t)S > bl) break;
+        out[n].t = rd32(b + k + 4);
+        out[n].p = b + k + 0x1c;
+        out[n].len = S;
+        n++;
+        k += 0x1c + (size_t)S;
+    }
+    return n;
+}
+
+static void wr32(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8);
+    p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24);
+}
+
+static void parse_vfx_one(const uint8_t *b, size_t bl, VFx *v);
+static int g_parsing_dxt_record;
+
+/* Re-parse the plugin with one particular legacy parameter block. */
+static int parse_dxt_record(const uint8_t *b, size_t bl, const uint8_t *pq, uint32_t pl, VFx *out)
+{
+    size_t q = dxt_param_off(b, bl);
+    if (!q || !pq || pl < 8) return 0;
+    size_t nb = q + (size_t)pl + 0x1c + (size_t)pl;
+    uint8_t *buf = malloc(nb);
+    if (!buf) return 0;
+    memcpy(buf, b, q);
+    memcpy(buf + q, pq, pl);
+    memset(buf + q + pl, 0, 0x1c);
+    wr32(buf + q + pl, 0x1c);
+    wr32(buf + q + pl + 0x18, pl);
+    memcpy(buf + q + pl + 0x1c, pq, pl);
+    g_parsing_dxt_record++;
+    parse_vfx_one(buf, nb, out);
+    g_parsing_dxt_record--;
+    free(buf);
+    return 1;
+}
+
+static const int VKF_LEGACY_FIELDS[] = {
+    VKF_AMOUNT, VKF_ANGLE, VKF_HUE, VKF_SAT, VKF_LUM, VKF_CX, VKF_CY,
+    VKF_BRIGHT, VKF_CONTRAST, VKF_BCENTER, VKF_A, VKF_B, VKF_DESAT,
+    VKF_P0, VKF_P1, VKF_P2, VKF_P3, VKF_P4, VKF_P5, VKF_P6, VKF_P7,
+    VKF_P8, VKF_P9, VKF_P10, VKF_P11, VKF_P12, VKF_P13, VKF_P14, VKF_P15,
+    VKF_P16, VKF_P17, VKF_P18, VKF_P19, VKF_P20, VKF_P21, VKF_P22, VKF_P23
+};
+
+static void vfx_capture_legacy(VFx *v, const uint8_t *b, size_t bl)
+{
+    if (!v || v->type == VFX_UNKNOWN || g_parsing_dxt_record) return;
+    DxtRec rec[256];
+    int nr = dxt_records(b, bl, rec, 256);
+    if (nr < 2) return;
+    for (int i = 1; i < nr; i++) {
+        int j = i;
+        while (j > 0 && rec[j].t < rec[j - 1].t) { DxtRec t = rec[j]; rec[j] = rec[j - 1]; rec[j - 1] = t; j--; }
+    }
+    int nf = (int)(sizeof VKF_LEGACY_FIELDS / sizeof VKF_LEGACY_FIELDS[0]);
+    double *vals = calloc((size_t)nr * (size_t)nf, sizeof(double));
+    if (!vals) return;
+    double fps = g_key_fps > 1e-6 ? g_key_fps : 25.0;
+    int any_active = v->type >= 0;
+    for (int r = 0; r < nr; r++) {
+        VFx fx;
+        vfx_defaults(&fx);
+        if (!parse_dxt_record(b, bl, rec[r].p, rec[r].len, &fx)) continue;
+        if (fx.type >= 0) any_active = 1;
+        for (int f = 0; f < nf; f++)
+            vals[(size_t)r * nf + f] = vfx_get_field(&fx, VKF_LEGACY_FIELDS[f]);
+    }
+    int varying[VKF_MAXP + 16], nv = 0;
+    for (int f = 0; f < nf; f++) {
+        int diff = 0;
+        for (int r = 1; r < nr; r++) {
+            double a = vals[f], b2 = vals[(size_t)r * nf + f];
+            if (isfinite(a) != isfinite(b2) || (isfinite(a) && fabs(a - b2) > 1e-8)) { diff = 1; break; }
+        }
+        if (diff) varying[nv++] = f;
+    }
+    if (nv) {
+        VLegacyAnim *la = calloc(1, sizeof *la);
+        if (la) {
+            int added = 0;
+            for (int q = 0; q < nv && added < (int)(sizeof la->k / sizeof la->k[0]); q++) {
+                int f = varying[q];
+                VFxTrack *k = &la->k[added];
+                k->t = malloc(sizeof(double) * (size_t)nr);
+                k->v = malloc(sizeof(double) * (size_t)nr);
+                if (!k->t || !k->v) { free(k->t); free(k->v); break; }
+                k->field = VKF_LEGACY_FIELDS[f];
+                k->n = nr;
+                for (int r = 0; r < nr; r++) {
+                    k->t[r] = (double)rec[r].t * 1e-7 * fps;
+                    k->v[r] = vals[(size_t)r * nf + f];
+                }
+                added++;
+            }
+            if (added) {
+                la->nk = added;
+                v->lanim = la;
+                if (any_active && v->type == VFX_NOOP && v->orig_type >= 0) v->type = v->orig_type;
+            } else free(la);
+        }
+    }
+    free(vals);
 }
 
 static void lab_or_blur_ofx(VFx *v, const char *id, const OfxParam *ps, int np)
@@ -7757,6 +8223,7 @@ static void parse_vfx_one(const uint8_t *b, size_t bl, VFx *v)
         if (v->stop_a[i] < 0) v->stop_a[i] = 0;
         if (v->stop_a[i] > 1) v->stop_a[i] = 1;
     }
+    if (strcmp(plug, FX_OFX)) vfx_capture_legacy(v, b, bl);
 }
 
 /* Audio plug-in chain: read Sony Pitch Shift settings. */
@@ -8275,6 +8742,7 @@ static int load_veg(Veg *V, const char *file, double tu)
     if (V->n < 24 || memcmp(d, "riff", 4)) fprintf(stderr, "tved: warning: %s doesn't look like a Vegas project\n", file);
     int done = 0;
     kids(V, 0, V->n, settings_cb, &done);
+    g_key_fps = V->proj_fps > 1e-6 ? V->proj_fps : 25.0;
     TrackList T = {0};
     find_tracks(V, 0, V->n, &T);
     for (int t = 0; t < T.n; t++) {
@@ -8824,6 +9292,23 @@ static void emit_vfx(Str *b, const VFx *v, int video_levels)
     }
 }
 
+static void emit_vfx_tween(Str *b, const VFx *v, const VFx *v2, int video_levels)
+{
+    if (!v2) { emit_vfx(b, v, video_levels); return; }
+    Str s = {0}, e = {0};
+    emit_vfx(&s, v, video_levels);
+    emit_vfx(&e, v2, video_levels);
+    char *q1 = s.s ? strchr(s.s, '"') : NULL, *q2 = s.s ? strrchr(s.s, '"') : NULL;
+    char *r1 = e.s ? strchr(e.s, '"') : NULL, *r2 = e.s ? strrchr(e.s, '"') : NULL;
+    if (q1 && q2 && r1 && r2 && q2 > q1 && r2 > r1) {
+        size_t n1 = (size_t)(q2 - q1 - 1), n2 = (size_t)(r2 - r1 - 1);
+        if (n1 == n2 && !memcmp(q1 + 1, r1 + 1, n1)) emit_vfx(b, v, video_levels);
+        else sa(b, " fxtween=\"%.*s|%.*s\"", (int)n1, q1 + 1, (int)n2, r1 + 1);
+    } else emit_vfx(b, v, video_levels);
+    sfree(&s);
+    sfree(&e);
+}
+
 /* --music on a plain .tved project: replace all music-source media paths with one file. */
 static int apply_music_paths(Project *P, const char *music)
 {
@@ -8845,6 +9330,19 @@ static int apply_music_paths(Project *P, const char *music)
 }
 
 /* Convert: returns the tved project text (caller frees), or NULL on a fatal error. */
+static int cmp_long_asc(const void *a, const void *b)
+{
+    long x = *(const long *)a, y = *(const long *)b;
+    return (x > y) - (x < y);
+}
+
+typedef struct { long k; double t; } KFrameBr;
+static int cmp_kframe_asc(const void *a, const void *b)
+{
+    const KFrameBr *x = a, *y = b;
+    return (x->k > y->k) - (x->k < y->k);
+}
+
 static void vkey_sample(const VKey *pc, int n, double t, VKey *out)
 {
     if (n <= 0) { memset(out, 0, sizeof *out); return; }
@@ -8862,26 +9360,120 @@ static void vkey_sample(const VKey *pc, int n, double t, VKey *out)
     out->rot = pc[i].rot + (pc[i + 1].rot - pc[i].rot) * u;
 }
 
-/* Split events with animated OFX effects into short static segments. The renderer's
- * effect graphs are static, so sampling the interpolated parameters every 0.2 s keeps
- * keyframed blur/HSL/spherize effects moving without a per-frame filter rebuild. */
+static int vfx_effective_type(const VFx *f)
+{
+    if (f->type >= 0) return f->type;
+    if (f->type == VFX_NOOP && f->orig_type >= 0) return f->orig_type;
+    return f->type;
+}
+
+static int vfx_tweenable_type(int t)
+{
+    switch (t) {
+    case FXE_INVERT: case FXE_GRAY: case FXE_HSL: case FXE_SEPIA:
+    case FXE_BRICON: case FXE_LAB:
+    case FXE_PINCH: case FXE_SPHERIZE: case FXE_SWIRL:
+    case FXE_WAVE: case FXE_TV:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+static int vfx_tween_fields_ok(const VFx *f)
+{
+    if (!f->lanim) return 1;
+    int t = vfx_effective_type(f);
+    for (int i = 0; i < f->lanim->nk; i++) {
+        int fld = f->lanim->k[i].field;
+        if (t == FXE_TV && fld != VKF_P3) return 0;
+        if (t == FXE_WAVE && (fld < VKF_P0 || fld > VKF_P7)) return 0;
+        if (t == FXE_SWIRL && (fld < VKF_P0 || fld > VKF_P4) && fld != VKF_P5) return 0;
+    }
+    return 1;
+}
+
+static int vfx_event_tweenable(const VEv *e, const VFx *tfx, int ntfx)
+{
+    int any = 0;
+    for (int k = 0; k < e->nfx; k++) {
+        const VFx *f = &e->fx[k];
+        if (!f->nkey && !f->anim && !f->lanim) continue;
+        any = 1;
+        if (!vfx_tweenable_type(vfx_effective_type(f))) return 0;
+        if (!vfx_tween_fields_ok(f)) return 0;
+    }
+    for (int k = 0; k < ntfx; k++) {
+        const VFx *f = &tfx[k];
+        if (!f->nkey && !f->anim && !f->lanim) continue;
+        any = 1;
+        if (!vfx_tweenable_type(vfx_effective_type(f))) return 0;
+        if (!vfx_tween_fields_ok(f)) return 0;
+    }
+    return any;
+}
+
+static int vfx_tween_pair_ok(const VFx *a, const VFx *b)
+{
+    int ta = vfx_effective_type(a), tb = vfx_effective_type(b);
+    if (ta != tb || !vfx_tweenable_type(ta)) return 0;
+    if (ta == FXE_WAVE) {
+        if ((a->prm[8] != 0) != (b->prm[8] != 0) || (a->prm[9] != 0) != (b->prm[9] != 0)) return 0;
+    } else if (ta == FXE_SWIRL) {
+        if ((a->prm[5] != 0) != (b->prm[5] != 0)) return 0;
+    } else if (ta == FXE_TV) {
+        for (int k = 0; k < 8; k++)
+            if (k != 3 && fabs(a->prm[k] - b->prm[k]) > 1e-9) return 0;
+    } else if (ta == FXE_SEPIA) {
+        if (a->ip[0] != b->ip[0]) return 0;
+    } else if (ta == FXE_LAB) {
+        if (a->invert != b->invert) return 0;
+    }
+    return 1;
+}
+
+static void vfx_eval_at(const VFx *src, double t_sec, VFx *out)
+{
+    *out = *src;
+    if (src->anim) vfx_resample(out, t_sec);
+    else if (src->lanim) vfx_apply_legacy_anim(out, src->lanim, t_sec);
+    else for (int q = 0; q < src->nkey; q++)
+        vfx_apply_key(out, &src->key[q], t_sec);
+}
+
+static void vfx_fix_tween_types(VFx *a, VFx *b)
+{
+    int ta = vfx_effective_type(a), tb = vfx_effective_type(b);
+    if ((a->type >= 0 || b->type >= 0) && ta == tb && ta >= 0) {
+        if (a->type < 0) a->type = ta;
+        if (b->type < 0) b->type = tb;
+    }
+}
+
+/* Split events with animated effects at keyframe boundaries.  Supported effects keep
+ * their start/end parameter values in one tweened clip so the renderer interpolates
+ * them with time expressions / per-frame LUTs instead of creating a clip per frame. */
 static VEv **keyframe_split(Veg *V, VegOpt *O, VEv **vids, int *nvp, VEv ***allocp, int *nallocp)
 {
-    (void)O;
     double kfps = V->proj_fps > 1e-6 ? V->proj_fps : 25.0;
+    double sfps = O->fps > 0 ? O->fps : kfps;
     g_key_fps = kfps;
     int nv = *nvp, cap = nv * 4 + 16, nout = 0, nalloc = 0;
+    int alloc_cap = nv * 32 + 16;
     VEv **out = malloc(sizeof(VEv *) * (size_t)cap);
-    VEv **alloc = malloc(sizeof(VEv *) * (size_t)(nv * 32 + 16));
+    VEv **alloc = malloc(sizeof(VEv *) * (size_t)alloc_cap);
     if (!out || !alloc) { free(out); free(alloc); return vids; }
     for (int i = 0; i < nv; i++) {
         VEv *e = vids[i];
         int has = 0;
-        for (int k = 0; k < e->nfx; k++) if (e->fx[k].nkey || e->fx[k].anim) has = 1;
+        for (int k = 0; k < e->nfx; k++)
+            if (e->fx[k].nkey || e->fx[k].anim || e->fx[k].lanim) has = 1;
         int has_pc = e->npc > 1;
         int ntfx = (e->track >= 0 && e->track < 512) ? V->ntfx[e->track] : 0;
         int has_tfx = 0;
-        for (int k = 0; k < ntfx; k++) if (V->tfx[e->track][k].nkey || V->tfx[e->track][k].anim) has_tfx = 1;
+        for (int k = 0; k < ntfx; k++)
+            if (V->tfx[e->track][k].nkey || V->tfx[e->track][k].anim || V->tfx[e->track][k].lanim) has_tfx = 1;
+        int use_tween = vfx_event_tweenable(e, ntfx ? V->tfx[e->track] : NULL, ntfx);
         if ((!has && !has_pc && !has_tfx) || e->gen >= 0 || e->length <= 0.001) {
             if (nout >= cap) { cap *= 2; out = realloc(out, sizeof(VEv *) * (size_t)cap); }
             out[nout++] = e;
@@ -8897,6 +9489,10 @@ static VEv **keyframe_split(Veg *V, VegOpt *O, VEv **vids, int *nvp, VEv ***allo
                 for (int q = 0; q < e->fx[k].anim->np; q++)
                     for (int j = 0; j < e->fx[k].anim->ps[q].nk; j++)
                         ADD_BR(e->fx[k].anim->ps[q].kt[j] / kfps);
+            if (e->fx[k].lanim)
+                for (int q = 0; q < e->fx[k].lanim->nk; q++)
+                    for (int j = 0; j < e->fx[k].lanim->k[q].n; j++)
+                        ADD_BR(e->fx[k].lanim->k[q].t[j] / kfps);
         }
         if (has_pc)
             for (int j = 0; j < e->npc; j++) ADD_BR(e->pc[j].t);
@@ -8909,74 +9505,176 @@ static VEv **keyframe_split(Veg *V, VegOpt *O, VEv **vids, int *nvp, VEv ***allo
                     for (int q = 0; q < V->tfx[e->track][k].anim->np; q++)
                         for (int j = 0; j < V->tfx[e->track][k].anim->ps[q].nk; j++)
                             ADD_BR(V->tfx[e->track][k].anim->ps[q].kt[j] / kfps - e->start);
+                if (V->tfx[e->track][k].lanim)
+                    for (int q = 0; q < V->tfx[e->track][k].lanim->nk; q++)
+                        for (int j = 0; j < V->tfx[e->track][k].lanim->k[q].n; j++)
+                            ADD_BR(V->tfx[e->track][k].lanim->k[q].t[j] / kfps - e->start);
             }
         #undef ADD_BR
-        for (int a = 0; a < nb; a++) for (int b = a + 1; b < nb; b++)
-            if (br[b] < br[a]) { double z = br[a]; br[a] = br[b]; br[b] = z; }
-        int uniq = 0;
-        for (int a = 0; a < nb; a++) if (!uniq || br[a] - br[uniq - 1] > 1e-5) br[uniq++] = br[a];
-        nb = uniq;
-        double cur = 0;
-        /* keyframe boundaries plus a 0.2 s ceiling between them */
-        for (int a = 0; a <= nb; a++) {
-            double nxt = a < nb ? br[a] : e->length;
-            if (nxt <= cur + 1e-6) continue;
-            int parts = (int)ceil((nxt - cur) / 0.2 - 1e-9);
-            if (parts < 1) parts = 1;
+        long S0 = lround(e->start * sfps);
+        long E0 = lround((e->start + e->length) * sfps);
+        long span = E0 - S0;
+        if (span <= 0) {
+            if (nout >= cap) { cap *= 2; out = realloc(out, sizeof(VEv *) * (size_t)cap); }
+            out[nout++] = e;
+            free(br);
+            continue;
+        }
+        /* Snap keyframe boundaries to the output frame grid, then subdivide each span
+         * by how fast its parameters move (up to one segment per output frame). */
+        KFrameBr *kb = malloc(sizeof(KFrameBr) * (size_t)(nb + 1));
+        int nkb = 0;
+        if (kb) {
+            for (int a = 0; a < nb; a++) {
+                long k;
+                if (use_tween) k = (long)ceil((e->start + br[a]) * sfps - 1e-6) - S0;
+                else k = lround((e->start + br[a]) * sfps) - S0;
+                if (k > 0 && k < span) { kb[nkb].k = k; kb[nkb].t = br[a]; nkb++; }
+            }
+            qsort(kb, (size_t)nkb, sizeof *kb, cmp_kframe_asc);
+            int u = 0;
+            for (int a = 0; a < nkb; a++) {
+                if (!u || kb[a].k != kb[u - 1].k) kb[u++] = kb[a];
+                else if (kb[a].t > kb[u - 1].t) kb[u - 1].t = kb[a].t;
+            }
+            nkb = u;
+        }
+        long kprev = 0;
+        double tkey_prev = 0;
+        int ni = nkb + 1;
+        for (int a = 0; a < ni; a++) {
+            long knext = a < nkb ? kb[a].k : span;
+            double tkey_next = a < nkb ? kb[a].t : e->length;
+            if (knext <= kprev) { tkey_prev = tkey_next; continue; }
+            double cur = kprev == 0 ? 0 : ((double)(S0 + kprev) / sfps - e->start);
+            double nxt = knext == span ? e->length : ((double)(S0 + knext) / sfps - e->start);
+            if (nxt <= cur + 1e-9) { kprev = knext; tkey_prev = tkey_next; continue; }
+            long nframes = knext - kprev;
+            int parts = 1;
+            if (!use_tween) {
+                double rel = 0;
+                for (int k = 0; k < e->nfx; k++)
+                    rel = fmax(rel, vfx_anim_change(&e->fx[k], cur, nxt));
+                if (has_tfx)
+                    for (int k = 0; k < ntfx; k++)
+                        rel = fmax(rel, vfx_anim_change(&V->tfx[e->track][k], e->start + cur, e->start + nxt));
+                parts = (int)ceil((nxt - cur) / 0.2 - 1e-9);
+                if (parts < 1) parts = 1;
+                if (rel > 1e-9) {
+                    int rp = (int)ceil(rel / 0.02 - 1e-9);
+                    if (rp > parts) parts = rp;
+                }
+                if (parts > nframes) parts = (int)nframes;
+                if (parts < 1) parts = 1;
+            }
             for (int q = 0; q < parts; q++) {
-                double s0 = cur + (nxt - cur) * q / parts;
-                double s1 = q == parts - 1 ? nxt : cur + (nxt - cur) * (q + 1) / parts;
-                if (s1 - s0 < 1e-5) continue;
+                long jk0, jk1;
+                if (use_tween) { jk0 = kprev; jk1 = knext; }
+                else {
+                    jk0 = kprev + (long)(((long long)q * nframes + parts / 2) / parts);
+                    jk1 = q == parts - 1 ? knext : kprev + (long)(((long long)(q + 1) * nframes + parts / 2) / parts);
+                }
+                if (jk1 <= jk0) continue;
+                double s0 = jk0 == 0 ? 0 : ((double)(S0 + jk0) / sfps - e->start);
+                double s1 = jk1 == span ? e->length : ((double)(S0 + jk1) / sfps - e->start);
+                double t_start_time = s0;
+                double t_end_time = s1;
+                double tkey0 = use_tween ? tkey_prev : 0;
+                double tkey1 = use_tween ? tkey_next : 0;
+                if (!use_tween && s1 - s0 < 1e-9) continue;
                 VEv *se = malloc(sizeof(VEv));
                 if (!se) break;
                 *se = *e;
+                se->fx_end = NULL;
+                se->has_fxspan = 0;
                 int totalfx = e->nfx + (has_tfx ? ntfx : 0);
                 se->fx = malloc(sizeof(VFx) * (size_t)(totalfx ? totalfx : 1));
                 if (!se->fx) { free(se); break; }
-                if (e->nfx) memcpy(se->fx, e->fx, sizeof(VFx) * (size_t)e->nfx);
-                if (has_tfx) {
-                    memcpy(se->fx + e->nfx, V->tfx[e->track], sizeof(VFx) * (size_t)ntfx);
-                    se->nfx = totalfx;
-                    se->trackfx_done = 1;
+                if (use_tween && totalfx) {
+                    se->fx_end = malloc(sizeof(VFx) * (size_t)totalfx);
+                    if (!se->fx_end) { free(se->fx); free(se); break; }
                 }
-                double mid = (s0 + s1) * 0.5, off = s0 * (e->rate > 0 ? e->rate : 1.0);
-                for (int k = 0; k < e->nfx; k++) {
-                    if (se->fx[k].anim) vfx_resample(&se->fx[k], mid);
-                    else for (int q = 0; q < se->fx[k].nkey; q++)
-                        vfx_apply_key(&se->fx[k], &se->fx[k].key[q], mid);
-                }
-                if (has_tfx)
-                    for (int k = 0; k < ntfx; k++) {
-                        if (se->fx[e->nfx + k].anim) vfx_resample(&se->fx[e->nfx + k], e->start + mid);
-                        else for (int q = 0; q < se->fx[e->nfx + k].nkey; q++)
-                            vfx_apply_key(&se->fx[e->nfx + k], &se->fx[e->nfx + k].key[q], e->start + mid);
+                if (use_tween) {
+                    double dur = tkey1 - tkey0;
+                    if (dur < 1e-9) dur = 1e-9;
+                    for (int k = 0; k < e->nfx; k++) {
+                        vfx_eval_at(&e->fx[k], tkey0, &se->fx[k]);
+                        vfx_eval_at(&e->fx[k], tkey1, &se->fx_end[k]);
+                        vfx_fix_tween_types(&se->fx[k], &se->fx_end[k]);
                     }
-                se->start = e->start + s0;
-                se->length = s1 - s0;
-                se->offset = e->offset + off;
+                    if (has_tfx)
+                        for (int k = 0; k < ntfx; k++) {
+                            vfx_eval_at(&V->tfx[e->track][k], e->start + tkey0, &se->fx[e->nfx + k]);
+                            vfx_eval_at(&V->tfx[e->track][k], e->start + tkey1, &se->fx_end[e->nfx + k]);
+                            vfx_fix_tween_types(&se->fx[e->nfx + k], &se->fx_end[e->nfx + k]);
+                        }
+                    if (has_tfx) { se->nfx = totalfx; se->trackfx_done = 1; }
+                    se->start = e->start + (jk0 == 0 ? 0 : t_start_time);
+                    se->length = t_end_time - (jk0 == 0 ? 0.0 : t_start_time);
+                    se->has_fxspan = 1;
+                    se->fx_off = t_start_time - tkey0;
+                    se->fx_dur = dur;
+                    se->offset = e->offset + ((double)jk0 / sfps) * (e->rate > 0 ? e->rate : 1.0);
+                } else {
+                    if (e->nfx) memcpy(se->fx, e->fx, sizeof(VFx) * (size_t)e->nfx);
+                    if (has_tfx) {
+                        memcpy(se->fx + e->nfx, V->tfx[e->track], sizeof(VFx) * (size_t)ntfx);
+                        se->nfx = totalfx;
+                        se->trackfx_done = 1;
+                    }
+                    /* sample where the output frame(s) actually fall relative to the event start */
+                    double et = ((double)(S0 + jk0 + S0 + jk1 - 1) * 0.5 / sfps) - e->start;
+                    double off = ((double)jk0 / sfps) * (e->rate > 0 ? e->rate : 1.0);
+                    for (int k = 0; k < e->nfx; k++) {
+                        if (se->fx[k].anim) vfx_resample(&se->fx[k], et);
+                        else if (se->fx[k].lanim) vfx_apply_legacy_anim(&se->fx[k], se->fx[k].lanim, et);
+                        else for (int q2 = 0; q2 < se->fx[k].nkey; q2++)
+                            vfx_apply_key(&se->fx[k], &se->fx[k].key[q2], et);
+                    }
+                    if (has_tfx)
+                        for (int k = 0; k < ntfx; k++) {
+                            if (se->fx[e->nfx + k].anim) vfx_resample(&se->fx[e->nfx + k], e->start + et);
+                            else if (se->fx[e->nfx + k].lanim)
+                                vfx_apply_legacy_anim(&se->fx[e->nfx + k], se->fx[e->nfx + k].lanim, e->start + et);
+                            else for (int q2 = 0; q2 < se->fx[e->nfx + k].nkey; q2++)
+                                vfx_apply_key(&se->fx[e->nfx + k], &se->fx[e->nfx + k].key[q2], e->start + et);
+                        }
+                    se->start = e->start + s0;
+                    se->length = s1 - s0;
+                    se->offset = e->offset + off;
+                }
                 if (e->npc > 1) {
                     se->pc = malloc(sizeof(VKey) * 2);
                     if (se->pc) {
-                        vkey_sample(e->pc, e->npc, s0, &se->pc[0]);
-                        vkey_sample(e->pc, e->npc, s1, &se->pc[1]);
+                        double pt0 = use_tween ? t_start_time : s0;
+                        double pt1 = use_tween ? t_end_time : s1;
+                        vkey_sample(e->pc, e->npc, pt0, &se->pc[0]);
+                        vkey_sample(e->pc, e->npc, pt1, &se->pc[1]);
                         se->pc[0].t = 0;
                         se->pc[1].t = se->length;
                         se->npc = 2;
                         se->split_pc = 1;
                     } else se->npc = e->npc;
                 }
-                se->fade_in = a == 0 && s0 < 1e-6 ? e->fade_in : 0;
-                se->fade_out = s1 >= e->length - 1e-6 ? e->fade_out : 0;
+                se->fade_in = jk0 == 0 ? e->fade_in : 0;
+                se->fade_out = jk1 == span ? e->fade_out : 0;
                 if (se->fade_in > se->length) se->fade_in = se->length;
                 if (se->fade_out > se->length) se->fade_out = se->length;
                 if (nout >= cap) { cap *= 2; out = realloc(out, sizeof(VEv *) * (size_t)cap); }
-                if (nalloc >= nv * 32 + 16) { /* extremely dense: stop splitting */ free(se->fx); free(se); goto next_event; }
+                if (nalloc >= alloc_cap) {
+                    int nc = alloc_cap * 2;
+                    VEv **na = realloc(alloc, sizeof(VEv *) * (size_t)nc);
+                    if (!na) { free(se->fx); free(se->fx_end); if (se->pc && se->split_pc) free(se->pc); free(se); goto next_event; }
+                    alloc = na; alloc_cap = nc;
+                }
                 out[nout++] = se;
                 alloc[nalloc++] = se;
             }
-            cur = nxt;
+            kprev = knext;
+            tkey_prev = tkey_next;
         }
 next_event:
+        free(kb);
         free(br);
     }
     *nvp = nout;
@@ -9262,7 +9960,8 @@ static char *veg_to_tved(const char *vegfile, VegOpt *O)
         if (!O->no_fx) {
             for (int k = 0; k < e->nfx; k++) {
                 VFx *f = &e->fx[k];
-                if (f->type >= 0) { emit_vfx(&fxo, f, V.video_levels); count_add(&fxdone, &nfd, vfx_done_name(f)); }
+                VFx *fe = e->fx_end ? &e->fx_end[k] : NULL;
+                if (f->type >= 0) { emit_vfx_tween(&fxo, f, fe, V.video_levels); count_add(&fxdone, &nfd, vfx_done_name(f)); }
                 else if (f->type == VFX_NOOP) {
                     char key[512];
                     vfx_noop_key(f, key, sizeof key);
@@ -9377,6 +10076,7 @@ static char *veg_to_tved(const char *vegfile, VegOpt *O)
         sa(&lines, "video %d %.6f %.6f %s in=%.6f", t, e->start, e->length, mn, O->src_offset + e->offset * rate);
         if (fabs(rate - 1) > 1e-9) sa(&lines, " speed=%.6f", rate);
         if (e->reversed) sa(&lines, " reverse=1");
+        if (e->has_fxspan) sa(&lines, " fxspan=%.9f,%.9f", e->fx_off, e->fx_dur);
         int fh = tfh, fv = tfv;
         int haspc = e->npc && !O->no_pancrop &&
                     fmin(fmin(fabs(e->pc[0].w), fabs(e->pc[0].h)), fmin(fabs(e->pc[e->npc - 1].w), fabs(e->pc[e->npc - 1].h))) >= 1;
@@ -9481,7 +10181,7 @@ static char *veg_to_tved(const char *vegfile, VegOpt *O)
         } else fprintf(stderr, "tved: could not write FX report to %s\n", rp);
         sfree(&rep);
     }
-    for (int i = 0; i < nsplit; i++) { free(split_alloc[i]->fx); if (split_alloc[i]->split_pc) free(split_alloc[i]->pc); free(split_alloc[i]); }
+    for (int i = 0; i < nsplit; i++) { free(split_alloc[i]->fx); free(split_alloc[i]->fx_end); if (split_alloc[i]->split_pc) free(split_alloc[i]->pc); free(split_alloc[i]); }
     free(split_alloc);
     free(vids);
     if (orig_vids != vids) free(orig_vids);
@@ -9736,7 +10436,7 @@ static void usage(void)
          "  --skip-audio NAME          leave out that source's sound (repeatable)\n"
          "  --size WxH --fps N --ar HZ (default: the project's own)   --limit SEC  --src-offset SEC\n"
          "  --no-speed --no-cutoff --no-pancrop --no-track-shadow --no-generators --no-fx --no-video --no-rubberband\n"
-         "  --enable-extra-keyframes  split animated OFX effects into interpolated clip segments\n"
+         "  --enable-extra-keyframes  tween animated OFX and legacy effects into interpolated clip segments\n"
          "  --enable-multipitch       allow multipitch= audio clips (finds or downloads multipitch)\n"
          "  --fx-clip N=EFFECT[=VALUE]  extra effect on video clip N (tv wavev invert gray hue sat punch ripple ...)\n"
          "  --last-in-front  --blend TRACK=MODE  --font FILE  --coord WxH  --time-unit N (default 1e7)\n"
