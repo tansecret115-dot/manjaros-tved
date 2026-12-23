@@ -9330,12 +9330,6 @@ static int apply_music_paths(Project *P, const char *music)
 }
 
 /* Convert: returns the tved project text (caller frees), or NULL on a fatal error. */
-static int cmp_long_asc(const void *a, const void *b)
-{
-    long x = *(const long *)a, y = *(const long *)b;
-    return (x > y) - (x < y);
-}
-
 typedef struct { long k; double t; } KFrameBr;
 static int cmp_kframe_asc(const void *a, const void *b)
 {
@@ -9411,25 +9405,6 @@ static int vfx_event_tweenable(const VEv *e, const VFx *tfx, int ntfx)
         if (!vfx_tween_fields_ok(f)) return 0;
     }
     return any;
-}
-
-static int vfx_tween_pair_ok(const VFx *a, const VFx *b)
-{
-    int ta = vfx_effective_type(a), tb = vfx_effective_type(b);
-    if (ta != tb || !vfx_tweenable_type(ta)) return 0;
-    if (ta == FXE_WAVE) {
-        if ((a->prm[8] != 0) != (b->prm[8] != 0) || (a->prm[9] != 0) != (b->prm[9] != 0)) return 0;
-    } else if (ta == FXE_SWIRL) {
-        if ((a->prm[5] != 0) != (b->prm[5] != 0)) return 0;
-    } else if (ta == FXE_TV) {
-        for (int k = 0; k < 8; k++)
-            if (k != 3 && fabs(a->prm[k] - b->prm[k]) > 1e-9) return 0;
-    } else if (ta == FXE_SEPIA) {
-        if (a->ip[0] != b->ip[0]) return 0;
-    } else if (ta == FXE_LAB) {
-        if (a->invert != b->invert) return 0;
-    }
-    return 1;
 }
 
 static void vfx_eval_at(const VFx *src, double t_sec, VFx *out)
