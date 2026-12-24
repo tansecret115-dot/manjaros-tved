@@ -1981,6 +1981,46 @@ static int mp_executable(const char *p)
     return stat(p, &st) == 0 && S_ISREG(st.st_mode) && access(p, X_OK) == 0;
 }
 
+/* Recursively look for one named file below dir. Used only as the final "/"
+ * fallback after the direct root check; symlinked directories are skipped to
+ * avoid loops, and virtual filesystems need not be walked. */
+static int find_file_deep(const char *dir, const char *name, int need_exec, int depth, char *out, size_t n)
+{
+    if (depth > 32) return 0;
+    DIR *d = opendir(dir);
+    if (!d) return 0;
+    int found = 0;
+    struct dirent *de;
+    while (!found && (de = readdir(d))) {
+        const char *nm = de->d_name;
+        if (!strcmp(nm, ".") || !strcmp(nm, "..")) continue;
+        if (!strcmp(dir, "/") && (!strcmp(nm, "proc") || !strcmp(nm, "sys") ||
+                                  !strcmp(nm, "dev") || !strcmp(nm, "lost+found"))) continue;
+        char path[PATH_MAX];
+        int k = snprintf(path, sizeof path, "%s%s%s", dir, !strcmp(dir, "/") ? "" : "/", nm);
+        if (k < 0 || (size_t)k >= sizeof path) continue;
+        struct stat st;
+        if (lstat(path, &st) != 0) continue;
+        if (S_ISLNK(st.st_mode)) {
+            struct stat st2;
+            if (stat(path, &st2) == 0 && S_ISREG(st2.st_mode) && !strcmp(nm, name) &&
+                (need_exec ? access(path, X_OK) == 0 : access(path, R_OK) == 0)) {
+                snprintf(out, n, "%s", path);
+                found = 1;
+            }
+        } else if (S_ISREG(st.st_mode)) {
+            if (!strcmp(nm, name) && (need_exec ? access(path, X_OK) == 0 : access(path, R_OK) == 0)) {
+                snprintf(out, n, "%s", path);
+                found = 1;
+            }
+        } else if (S_ISDIR(st.st_mode)) {
+            if (depth < 32 && find_file_deep(path, name, need_exec, depth + 1, out, n)) found = 1;
+        }
+    }
+    closedir(d);
+    return found;
+}
+
 static int mp_find_cmd(const char *name, char *out, size_t n)
 {
     const char *path = getenv("PATH");
@@ -2077,6 +2117,10 @@ static int find_multipitch(void)
         }
     if (mp_executable("/multipitch")) {
         snprintf(g_multipitch_bin, sizeof g_multipitch_bin, "%s", "/multipitch");
+        return 1;
+    }
+    if (find_file_deep("/", "multipitch", 1, 0, cand, sizeof cand)) {
+        snprintf(g_multipitch_bin, sizeof g_multipitch_bin, "%s", cand);
         return 1;
     }
     return 0;
@@ -3036,6 +3080,7 @@ static int lut_resolve_file(Project *P, const char *name, const char *workdir, c
     if (lut_try_path(cand, out, n)) return 1;
     snprintf(cand, sizeof cand, "/%s", base);
     if (lut_try_path(cand, out, n)) return 1;
+    if (find_file_deep("/", base, 0, 0, out, n)) return 1;
     if (ci_contains(base, "thermal")) {
         snprintf(out, n, "%s/lut_thermal_fallback.cube", workdir);
         static int warned = 0;
