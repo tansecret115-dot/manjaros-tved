@@ -2974,6 +2974,60 @@ static int lut_resolve_file(Project *P, const char *name, const char *workdir, c
         snprintf(cand, sizeof cand, "%s/%s", dirs[i], base);
         if (lut_try_path(cand, out, n)) return 1;
     }
+
+    /* Same fallback locations as the multipitch search, but only looking for a
+     * readable file (never downloading one). */
+    const char *lut_env = getenv("TVED_LUT");
+    if (lut_env && *lut_env) {
+        if (lut_try_path(lut_env, out, n)) return 1;
+        snprintf(cand, sizeof cand, "%s/%s", lut_env, base);
+        if (lut_try_path(cand, out, n)) return 1;
+    }
+    const char *path_env = getenv("PATH");
+    if (path_env) {
+        for (const char *q = path_env;;) {
+            const char *e = strchr(q, ':');
+            size_t len = e ? (size_t)(e - q) : strlen(q);
+            char d[PATH_MAX];
+            if (len == 0) snprintf(d, sizeof d, ".");
+            else snprintf(d, sizeof d, "%.*s", (int)len, q);
+            snprintf(cand, sizeof cand, "%s/%s", d, base);
+            if (lut_try_path(cand, out, n)) return 1;
+            if (!e) break;
+            q = e + 1;
+        }
+    }
+    char exe[PATH_MAX];
+    ssize_t en = readlink("/proc/self/exe", exe, sizeof exe - 1);
+    if (en > 0) {
+        exe[en] = 0;
+        char *sl = strrchr(exe, '/');
+        if (sl) {
+            *sl = 0;
+            snprintf(cand, sizeof cand, "%s/%s", exe, base);
+            if (lut_try_path(cand, out, n)) return 1;
+        }
+    }
+    char cache[PATH_MAX];
+    if (mp_cache_dir(cache, sizeof cache)) {
+        snprintf(cand, sizeof cand, "%s/%s", cache, base);
+        if (lut_try_path(cand, out, n)) return 1;
+    }
+    if (home) {
+        static const char *rels[] = {
+            "IronVideo/editor", "IronVideo", "tved", ".local/bin", "", NULL
+        };
+        for (int i = 0; rels[i]; i++) {
+            if (rels[i][0]) snprintf(cand, sizeof cand, "%s/%s/%s", home, rels[i], base);
+            else snprintf(cand, sizeof cand, "%s/%s", home, base);
+            if (lut_try_path(cand, out, n)) return 1;
+        }
+    }
+    static const char *fixed_dirs[] = { ".", "/usr/local/bin", "/usr/bin", "/opt", NULL };
+    for (int i = 0; fixed_dirs[i]; i++) {
+        snprintf(cand, sizeof cand, "%s/%s", fixed_dirs[i], base);
+        if (lut_try_path(cand, out, n)) return 1;
+    }
     snprintf(cand, sizeof cand, "%s/%s", workdir, base);
     if (lut_try_path(cand, out, n)) return 1;
     if (ci_contains(base, "thermal")) {
