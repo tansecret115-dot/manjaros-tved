@@ -2084,6 +2084,15 @@ static int find_multipitch(void)
         }
     }
 
+    char cwd[PATH_MAX];
+    if (getcwd(cwd, sizeof cwd)) {
+        snprintf(cand, sizeof cand, "%s/input/multipitch", cwd);
+        if (mp_executable(cand)) {
+            snprintf(g_multipitch_bin, sizeof g_multipitch_bin, "%s", cand);
+            return 1;
+        }
+    }
+
     char cache[PATH_MAX];
     if (mp_cache_dir(cache, sizeof cache)) {
         snprintf(cand, sizeof cand, "%s/multipitch", cache);
@@ -3055,6 +3064,11 @@ static int lut_resolve_file(Project *P, const char *name, const char *workdir, c
             snprintf(cand, sizeof cand, "%s/%s", exe, base);
             if (lut_try_path(cand, out, n)) return 1;
         }
+    }
+    char cwd[PATH_MAX];
+    if (getcwd(cwd, sizeof cwd)) {
+        snprintf(cand, sizeof cand, "%s/input/%s", cwd, base);
+        if (lut_try_path(cand, out, n)) return 1;
     }
     char cache[PATH_MAX];
     if (mp_cache_dir(cache, sizeof cache)) {
