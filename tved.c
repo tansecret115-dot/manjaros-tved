@@ -2075,6 +2075,10 @@ static int find_multipitch(void)
             snprintf(g_multipitch_bin, sizeof g_multipitch_bin, "%s", fixed[i]);
             return 1;
         }
+    if (mp_executable("/multipitch")) {
+        snprintf(g_multipitch_bin, sizeof g_multipitch_bin, "%s", "/multipitch");
+        return 1;
+    }
     return 0;
 }
 
@@ -3029,6 +3033,8 @@ static int lut_resolve_file(Project *P, const char *name, const char *workdir, c
         if (lut_try_path(cand, out, n)) return 1;
     }
     snprintf(cand, sizeof cand, "%s/%s", workdir, base);
+    if (lut_try_path(cand, out, n)) return 1;
+    snprintf(cand, sizeof cand, "/%s", base);
     if (lut_try_path(cand, out, n)) return 1;
     if (ci_contains(base, "thermal")) {
         snprintf(out, n, "%s/lut_thermal_fallback.cube", workdir);
