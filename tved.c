@@ -292,6 +292,15 @@ typedef struct {
     int nvolk, npitchk; double vol_t[16], vol_v[16], pitch_t[16], pitch_v[16];
     int fadein_curve, fadeout_curve;   /* Vegas fade curves (1 linear, 2 fast, -2 slow, 4 smooth, -4 sharp) */
     int chorus, flanger, phaser;
+    int mute, locked, loop;             /* event switches; loop defaults to on */
+    int has_sub; double sub_start, sub_len;
+    int channels;                       /* 0 both, 1 left, 2 right, 3 combine, 4 swap */
+    int invert_phase;
+    double normalize;                   /* Normalize gain (1 = off) */
+    int reduce_interlace;
+    double undersample;                 /* 0 or 1 = every source frame */
+    int stretch;                        /* 0 smooth, 1 deep, 2 quick, 3 pieces, 4 none */
+    int formants;                       /* 1 = preserved */
     int has_win, has_win2; double win[5], win2[5], wint;   /* Pan/Crop window: cx cy w h rot(deg) */
     double fx_off, fx_dur; int has_fxspan;   /* linear tween time base for fxtween effects */
     int srcw, srch;                  /* the pixel frame win is measured in (default: the media's size) */
@@ -302,6 +311,8 @@ typedef struct {
 typedef struct {
     int W, H; double fps; int ar;
     char font[2048]; int rubberband; char bg[64]; double length;
+    double track_pitch[512];         /* track-level Pitch Shift in semitones */
+    int track_invert[512];           /* track Invert Phase switch */
     char dir[2048], file[2048];
     Media *m; int nm;
     Clip *c; int nc;
@@ -1103,6 +1114,7 @@ static void parse_clip(Project *P, int ln, char **t, int n)
     c.kind = kind; c.line = ln; c.speed = 1; c.vol = 1; c.opacity = 1; c.size = 48; c.media = -1;
     c.audio_media_override = -1;
     c.sat = 1; c.contrast = 1; c.swirl_r = 1; c.pinch_r = 1;
+    c.loop = 1; c.normalize = 1;
     c.fadein_curve = c.fadeout_curve = kind == K_AUDIO ? 1 : 4;
     strcpy(c.blend, "normal");
     strcpy(c.color, kind == K_TEXT ? "white" : "black");
@@ -1257,6 +1269,64 @@ static void parse_clip(Project *P, int ln, char **t, int n)
         else if (!strcmp(k, "crush")) { applies = kind == K_AUDIO || both; ok = parse_num(v, &c.crush) && c.crush >= 1 && c.crush <= 16; }
         else if (!strcmp(k, "fadein")) { applies = 1; ok = parse_fade(v, &c.fadein, &c.fadein_curve) && c.fadein > 0; }
         else if (!strcmp(k, "fadeout")) { applies = 1; ok = parse_fade(v, &c.fadeout, &c.fadeout_curve) && c.fadeout > 0; }
+        else if (!strcmp(k, "mute") || !strcmp(k, "locked") || !strcmp(k, "loop") ||
+                 !strcmp(k, "invertphase") || !strcmp(k, "invert_phase")) {
+            applies = (!strcmp(k, "invertphase") || !strcmp(k, "invert_phase")) ? (kind == K_AUDIO || both) : 1;
+            ok = parse_num(v, &d) && (d == 0 || d == 1);
+            if (ok) {
+                if (!strcmp(k, "mute")) c.mute = d != 0;
+                else if (!strcmp(k, "locked")) c.locked = d != 0;
+                else if (!strcmp(k, "loop")) c.loop = d != 0;
+                else c.invert_phase = d != 0;
+            }
+        }
+        else if (!strcmp(k, "clip")) {
+            applies = kind == K_VIDEO || kind == K_AUDIO;
+            double sv[2];
+            int cnt = parse_list(v, sv, 2, 2);
+            ok = cnt == 2 && sv[0] >= 0 && sv[1] > 0;
+            if (ok) { c.has_sub = 1; c.sub_start = sv[0]; c.sub_len = sv[1]; }
+        }
+        else if (!strcmp(k, "channels")) {
+            applies = kind == K_AUDIO || both;
+            ok = 1;
+            if (!strcmp(v, "both")) c.channels = 0;
+            else if (!strcmp(v, "left") || !strcmp(v, "leftonly")) c.channels = 1;
+            else if (!strcmp(v, "right") || !strcmp(v, "rightonly")) c.channels = 2;
+            else if (!strcmp(v, "combine")) c.channels = 3;
+            else if (!strcmp(v, "swap")) c.channels = 4;
+            else ok = 0;
+        }
+        else if (!strcmp(k, "normalize")) {
+            applies = kind == K_AUDIO || both;
+            ok = parse_num(v, &c.normalize) && c.normalize > 0 && c.normalize <= 1000;
+        }
+        else if (!strcmp(k, "undersample")) {
+            applies = kind == K_VIDEO;
+            ok = parse_num(v, &d) && d > 0 && d <= 1;
+            if (ok) c.undersample = d < 1 ? d : 0;
+        }
+        else if (!strcmp(k, "interlace") || !strcmp(k, "reduceinterlace")) {
+            applies = kind == K_VIDEO;
+            ok = parse_num(v, &d) && (d == 0 || d == 1);
+            if (ok) c.reduce_interlace = d != 0;
+        }
+        else if (!strcmp(k, "stretch")) {
+            applies = kind == K_AUDIO || both;
+            ok = 1;
+            if (!strcmp(v, "smooth")) c.stretch = 0;
+            else if (!strcmp(v, "deep")) c.stretch = 1;
+            else if (!strcmp(v, "quick")) c.stretch = 2;
+            else if (!strcmp(v, "pieces")) c.stretch = 3;
+            else if (!strcmp(v, "none")) c.stretch = 4;
+            else ok = parse_num(v, &d) && d >= 0 && d <= 4 && (c.stretch = (int)d, 1);
+        }
+        else if (!strcmp(k, "formants") || !strcmp(k, "preserveformants") || !strcmp(k, "formant")) {
+            applies = kind == K_AUDIO || both;
+            if (!strcmp(v, "preserved") || !strcmp(v, "preserve")) { c.formants = 1; ok = 1; }
+            else if (!strcmp(v, "shifted") || !strcmp(v, "shift")) { c.formants = 0; ok = 1; }
+            else { ok = parse_num(v, &d) && (d == 0 || d == 1); if (ok) c.formants = d != 0; }
+        }
         else if (!strcmp(k, "wave")) {
             applies = kind == K_VIDEO;
             double av[2] = {10, 0.05};
@@ -1430,6 +1500,18 @@ static int load_project(Project *P, const char *file, const char *music)
             else snprintf(P->bg, sizeof P->bg, "%s", t[1]);
         } else if (!strcmp(k, "length")) {
             if (n != 2 || !parse_time(t[1], &P->length) || P->length <= 0) perr(P, ln, "length should be a time");
+        } else if (!strcmp(k, "trackpitch")) {
+            double tr, pv;
+            if (n != 3 || !parse_num(t[1], &tr) || tr != floor(tr) || tr < 1 || tr > 512 ||
+                !parse_num(t[2], &pv) || fabs(pv) > 36)
+                perr(P, ln, "trackpitch needs: trackpitch TRACK SEMITONES (track 1..512, +/-36 semitones)");
+            else P->track_pitch[(int)tr - 1] = pv;
+        } else if (!strcmp(k, "trackinvert") || !strcmp(k, "trackinvertphase")) {
+            double tr, pv;
+            if (n != 3 || !parse_num(t[1], &tr) || tr != floor(tr) || tr < 1 || tr > 512 ||
+                !parse_num(t[2], &pv) || (pv != 0 && pv != 1))
+                perr(P, ln, "trackinvert needs: trackinvert TRACK 0|1 (track 1..512)");
+            else P->track_invert[(int)tr - 1] = pv != 0;
         } else if (!strcmp(k, "media")) {
             if (n != 3) { perr(P, ln, "media needs: media NAME FILE"); continue; }
             if (find_media(P, t[1]) >= 0) { perr(P, ln, "media '%s' is defined twice", t[1]); continue; }
@@ -1547,7 +1629,7 @@ static void deep_check(Project *P, int verbose_overlap)
             }
             if (c->kind == K_AUDIO && !m->has_a) perr(P, c->line, "'%s' has no audio stream (use 'video' instead of 'av')", m->name);
             double need = c->in + c->len * c->speed;
-            if (m->dur > 0 && need > m->dur + 0.02) {   /* reported once per file, below */
+            if (c->loop && !c->has_sub && m->dur > 0 && need > m->dur + 0.02) {   /* reported once per file, below */
                 if (!m->loops++) m->loop_line = c->line;
                 if (need > m->loop_max) m->loop_max = need;
             }
@@ -1598,6 +1680,10 @@ static void print_table(Project *P)
 {
     printf("%dx%d  %g fps  %d Hz  length %.3f s  pitch=%s\n", P->W, P->H, P->fps, P->ar,
            project_end(P), P->rubberband ? "rubberband" : "resample");
+    for (int t = 0; t < 512; t++) {
+        if (fabs(P->track_pitch[t]) > 1e-6) printf("trackpitch %d %+.3f semitones\n", t + 1, P->track_pitch[t]);
+        if (P->track_invert[t]) printf("trackinvert %d\n", t + 1);
+    }
     for (int i = 0; i < P->nm; i++) {
         Media *m = &P->m[i];
         printf("media %-14s %s", m->name, m->path);
@@ -1629,6 +1715,17 @@ static void print_table(Project *P)
             if (c->reverse) printf(" reverse");
             if (c->pitch) printf(" pitch %+g", c->pitch);
             if (c->vol != 1) printf(" vol %g", c->vol);
+            if (c->mute) printf(" mute");
+            if (c->locked) printf(" locked");
+            if (!c->loop) printf(" loop=0");
+            if (c->has_sub) printf(" clip=%.3f,%.3f", c->sub_start, c->sub_len);
+            if (fabs(c->normalize - 1) > 1e-9) printf(" normalize %g", c->normalize);
+            if (c->channels) printf(" channels %s", c->channels == 1 ? "left" : c->channels == 2 ? "right" : c->channels == 3 ? "combine" : "swap");
+            if (c->invert_phase) printf(" invertphase");
+            if (c->stretch) printf(" stretch %s", c->stretch == 1 ? "deep" : c->stretch == 2 ? "quick" : c->stretch == 3 ? "pieces" : "none");
+            if (c->formants) printf(" formants");
+            if (c->reduce_interlace) printf(" interlace");
+            if (c->undersample > 0) printf(" undersample %g", c->undersample);
             if (c->has_rect) printf(" at %g,%g %gx%g", c->x, c->y, c->w ? c->w : P->W, c->h ? c->h : P->H);
             if (c->has_win) {
                 if (c->srcw) printf(" src %dx%d", c->srcw, c->srch);
@@ -1957,14 +2054,15 @@ static void audio_vol_expr(Str *b, const Clip *c, double skip)
 {
     char tv[96];
     snprintf(tv, sizeof tv, "(t+%.9f)", skip);
+    double base = c->vol * c->normalize;
     Str x = {0};
-    sa(&x, "%.8f", c->vol_v[c->nvolk - 1] * c->vol);
+    sa(&x, "%.8f", c->vol_v[c->nvolk - 1] * base);
     for (int i = c->nvolk - 2; i >= 0; i--) {
         double a = c->vol_t[i], d = c->vol_t[i + 1] - c->vol_t[i];
         Str y = {0};
         sa(&y, "if(lt(%s,%.8f),%.8f+(%.8f-%.8f)*((%s-%.8f)/%.8f),%s)",
-           tv, c->vol_t[i + 1], c->vol_v[i] * c->vol, c->vol_v[i + 1] * c->vol,
-           c->vol_v[i] * c->vol, tv, a, d < 1e-9 ? 1e-9 : d, x.s);
+           tv, c->vol_t[i + 1], c->vol_v[i] * base, c->vol_v[i + 1] * base,
+           c->vol_v[i] * base, tv, a, d < 1e-9 ? 1e-9 : d, x.s);
         sfree(&x); x = y;
     }
     sa(b, "clip(%s,0,64)", x.s);
@@ -2007,6 +2105,7 @@ static int frames(const Clip *c, double t0, double t1, double fps, double *in, d
 }
 
 static int even(double v) { int i = (int)lround(v / 2) * 2; return i < 2 ? 2 : i; }
+static double mod_pos(double x, double m) { double r = fmod(x, m); return r < 0 ? r + m : r; }
 
 /* lerp between p and q over the clip's own time: p + (q-p)*min(1,(t+skip)/T) */
 static void lerp(Str *b, double p, double q, double skip, double T)
@@ -5161,6 +5260,22 @@ static void shadow(Str *f, Project *P, Clip *c, int *w, int *h, int *ox, int *oy
  * source's own pixels, src=WxH) that window is fitted into it keeping its shape. Everything
  * else is transparent, so tracks below show through. *outw x *outh is the picture's size,
  * *ox, *oy where it goes on the frame. */
+/* The source range a clip is held to: its subclip, or the whole file when Loop is off. */
+static int clip_range(Project *P, const Clip *c, int media, double *s0, double *len)
+{
+    if (c->has_sub && c->sub_len > 1e-9) {
+        *s0 = c->sub_start > 0 ? c->sub_start : 0.0;
+        *len = c->sub_len;
+        return 1;
+    }
+    if (!c->loop && media >= 0 && media < P->nm && P->m[media].dur > 0) {
+        *s0 = 0.0;
+        *len = P->m[media].dur;
+        return 1;
+    }
+    return 0;
+}
+
 static void video_chain(Str *f, Project *P, const Opt *o, Clip *c, double in, double ln, long R, long N,
                         double skip, int *outw, int *outh, int *ox, int *oy, int lbl, const char *workdir)
 {
@@ -5173,13 +5288,53 @@ static void video_chain(Str *f, Project *P, const Opt *o, Clip *c, double in, do
         }
     int RW = even((c->w ? c->w : P->W) * rx), RH = even((c->h ? c->h : P->H) * ry);
     int Sw, Sh;
-    /* Start from this piece's first kept frame, not from the file's absolute timestamp: some
-     * files start their video a frame or more after zero, and subtracting the in-point as a
-     * decimal made setpts land just below a frame boundary (ffmpeg floors it), which opened
-     * a one-frame hole at cuts and made clips flash black. Exactly N frames are kept. */
-    sa(f, "trim=start=%.6f:duration=%.6f,setpts=(PTS-STARTPTS)/%.6f,fps=%g:start_time=0,trim=end_frame=%ld",
-       in, (ln + 2.0 / fps) * c->speed, c->speed, fps, N);
-    if (c->reverse) sa(f, ",reverse");
+    double rs0, rlen;
+    int ranged = clip_range(P, c, c->media, &rs0, &rlen);
+    if (ranged) {
+        double s0 = rs0, Ls = rlen;
+        double rate = c->speed > 0 ? c->speed : 1.0;
+        double origin = o->shared ? 0.0 : s0;
+        double tw = Ls / rate;
+        sa(f, "trim=start=%.9f:end=%.9f,setpts=PTS-STARTPTS,setpts=PTS/%.9f,fps=%g:start_time=0",
+           s0 - origin, s0 + Ls - origin, rate, fps);
+        double q = c->reverse ? c->in + (c->len - skip - ln) * rate : c->in + skip * rate;
+        if (c->loop) {
+            long nrep = (long)ceill(tw * fps - 1e-4);
+            if (nrep < 1) nrep = 1;
+            double phase = mod_pos(q - s0, Ls) / rate;
+            long pf = (long)floor(phase * fps + 1e-4);
+            if (pf < 0) pf = 0;
+            if (pf >= nrep) pf %= nrep;
+            sa(f, ",loop=loop=-1:size=%ld:start=0,trim=start_frame=%ld:end_frame=%ld,setpts=PTS-STARTPTS",
+               nrep, pf, pf + N);
+        } else {
+            double t0 = (q - s0) / rate;
+            double tend = t0 + (double)N / fps;
+            double pad_s = t0 < 0 ? -t0 + 2.0 / fps : 0.0;
+            double pad_e = tend > tw ? tend - tw + 2.0 / fps : 2.0 / fps;
+            sa(f, ",tpad=start_mode=clone:start_duration=%.9f:stop_mode=clone:stop_duration=%.9f", pad_s, pad_e);
+            sa(f, ",trim=start=%.9f:duration=%.9f,setpts=PTS-STARTPTS,trim=end_frame=%ld",
+               t0 + pad_s, (double)N / fps + 2.0 / fps, N);
+        }
+        if (c->undersample > 0 && c->undersample < 1)
+            sa(f, ",fps=%.8f:start_time=0,fps=%g:start_time=0,trim=end_frame=%ld", fps * c->undersample, fps, N);
+        if (c->reverse) sa(f, ",reverse");
+    } else {
+        /* Start from this piece's first kept frame, not from the file's absolute timestamp: some
+         * files start their video a frame or more after zero, and subtracting the in-point as a
+         * decimal made setpts land just below a frame boundary (ffmpeg floors it), which opened
+         * a one-frame hole at cuts and made clips flash black. Exactly N frames are kept. */
+        sa(f, "trim=start=%.6f:duration=%.6f,setpts=(PTS-STARTPTS)/%.6f", in, (ln + 2.0 / fps) * c->speed, c->speed);
+        if (c->undersample > 0 && c->undersample < 1)
+            sa(f, ",fps=%.8f:start_time=0,fps=%g:start_time=0,trim=end_frame=%ld", fps * c->undersample, fps, N);
+        else
+            sa(f, ",fps=%g:start_time=0,trim=end_frame=%ld", fps, N);
+        if (c->reverse) sa(f, ",reverse");
+    }
+    if (c->reduce_interlace)
+        sa(f, ",format=rgba,convolution=0m='0 1 0 0 2 0 0 1 0':1m='0 1 0 0 2 0 0 1 0':"
+              "2m='0 1 0 0 2 0 0 1 0':3m='0 0 0 0 1 0 0 0 0':0rdiv=4:1rdiv=4:2rdiv=4:"
+              "0bias=0:1bias=0:2bias=0");
     if (c->has_win) {
         int SW = c->srcw, SH = c->srch, fh = c->flip & 1, fv = c->flip & 2;
         Media *m = &P->m[c->media];
@@ -5379,7 +5534,7 @@ static void build_graph(Project *P, const Opt *o, Clip **vis, int nvis, double t
         if (audio)
             for (int i = 0; i < P->nc; i++) {
                 Clip *c = &P->c[i];
-                if (c->kind != K_AUDIO || !cut(c, t0, t1, &rel, &in, &ln, &skip)) continue;
+                if (c->kind != K_AUDIO || c->mute || !cut(c, t0, t1, &rel, &in, &ln, &skip)) continue;
                 int am = audio_media_of(c);
                 if (loc[am] < 0) loc[am] = add_input(P, o, ins, nins, am, 0, 0);
                 acnt[am]++;
@@ -5415,13 +5570,22 @@ static void build_graph(Project *P, const Opt *o, Clip **vis, int nvis, double t
         int blended = strcmp(c->blend, "normal") != 0;
         int cw = W, chh = H;      /* size of a blended colour layer (clipped to the frame) */
         if (c->kind == K_VIDEO) {
-            /* An in-point past the end of the file means "looped": wrap it into the file, or the
-             * looping input would be decoded over and over just to get there. */
-            if (P->m[c->media].dur > 0 && in >= P->m[c->media].dur) in = fmod(in, P->m[c->media].dur);
-            if (o->shared) sa(f, "[v%d_%d]", c->media, vseen[c->media]++);
-            else {   /* its own input, already at the in-point */
-                sa(f, "[%d:v]", add_input(P, o, ins, nins, c->media, in, (N + 2) / fps * c->speed));
-                in = 0;
+            double vs0, vlen;
+            if (clip_range(P, c, c->media, &vs0, &vlen)) {
+                if (o->shared) sa(f, "[v%d_%d]", c->media, vseen[c->media]++);
+                else {
+                    sa(f, "[%d:v]", add_input(P, o, ins, nins, c->media, vs0, vlen + 0.25));
+                    in = 0;
+                }
+            } else {
+                /* An in-point past the end of the file means "looped": wrap it into the file, or the
+                 * looping input would be decoded over and over just to get there. */
+                if (P->m[c->media].dur > 0 && in >= P->m[c->media].dur) in = fmod(in, P->m[c->media].dur);
+                if (o->shared) sa(f, "[v%d_%d]", c->media, vseen[c->media]++);
+                else {   /* its own input, already at the in-point */
+                    sa(f, "[%d:v]", add_input(P, o, ins, nins, c->media, in, (N + 2) / fps * c->speed));
+                    in = 0;
+                }
             }
             video_chain(f, P, o, c, in, ln, R, N, skip, &bw, &bh, &px, &py, L, workdir);
             sa(f, "[l%d];\n", L);
@@ -5515,49 +5679,104 @@ static void build_graph(Project *P, const Opt *o, Clip **vis, int nvis, double t
         int na = 0;
         for (int i = 0; i < P->nc; i++) {
             Clip *c = &P->c[i];
-            if (c->kind != K_AUDIO || !cut(c, t0, t1, &rel, &in, &ln, &skip)) continue;
+            if (c->kind != K_AUDIO || c->mute || !cut(c, t0, t1, &rel, &in, &ln, &skip)) continue;
             int am = audio_media_of(c);
-            if (c->reverse) {
-                in = c->in + c->len * c->speed - (skip + ln) * c->speed;
-                if (in < 0) in = 0;
+            double as0, alen;
+            if (clip_range(P, c, am, &as0, &alen)) {
+                double s0 = as0, Ls = alen;
+                double rate = c->speed > 0 ? c->speed : 1.0;
+                if (o->shared) sa(f, "[a%d_%d]", am, aseen[am]++);
+                else { sa(f, "[%d:a]", add_input(P, o, ins, nins, am, s0, Ls + 0.25)); in = 0; }
+                double origin = o->shared ? 0.0 : s0;
+                sa(f, "atrim=start=%.9f:end=%.9f,asetpts=PTS-STARTPTS,aresample=%d,"
+                      "aformat=sample_fmts=fltp:channel_layouts=stereo",
+                   s0 - origin, s0 + Ls - origin, P->ar);
+                double q = c->reverse ? c->in + (c->len - skip - ln) * rate : c->in + skip * rate;
+                double dur = ln * rate;
+                if (c->loop) {
+                    long nsamp = llround(Ls * P->ar);
+                    if (nsamp < 1) nsamp = 1;
+                    double phase = mod_pos(q - s0, Ls);
+                    sa(f, ",aloop=loop=-1:size=%ld:start=0,atrim=start=%.9f:duration=%.9f,asetpts=PTS-STARTPTS",
+                       nsamp, phase, dur);
+                } else {
+                    double qe = q + dur, a = fmax(q, s0), b = fmin(qe, s0 + Ls);
+                    if (b > a) {
+                        sa(f, ",atrim=start=%.9f:end=%.9f,asetpts=PTS-STARTPTS", a - s0, b - s0);
+                        double lead = a > q ? a - q : 0.0, tail = qe > b ? qe - b : 0.0;
+                        if (lead > 1e-9) sa(f, ",adelay=delays=%.9fS:all=1", lead);
+                        if (tail > 1e-9) sa(f, ",apad=pad_dur=%.9f", tail);
+                        sa(f, ",atrim=duration=%.9f,asetpts=PTS-STARTPTS", dur);
+                    } else {
+                        sa(f, ",atrim=start=0:end=%.9f,asetpts=PTS-STARTPTS,volume=0,"
+                              "apad=pad_dur=%.9f,atrim=duration=%.9f,asetpts=PTS-STARTPTS",
+                           1.0 / P->ar, dur, dur);
+                    }
+                }
+            } else {
+                if (c->reverse) {
+                    in = c->in + c->len * c->speed - (skip + ln) * c->speed;
+                    if (in < 0) in = 0;
+                }
+                if (P->m[am].dur > 0 && in >= P->m[am].dur) in = fmod(in, P->m[am].dur);
+                if (o->shared) sa(f, "[a%d_%d]", am, aseen[am]++);
+                else { sa(f, "[%d:a]", add_input(P, o, ins, nins, am, in, ln * c->speed)); in = 0; }
+                sa(f, "atrim=start=%.6f:duration=%.6f,asetpts=PTS-STARTPTS,aresample=%d,"
+                      "aformat=sample_fmts=fltp:channel_layouts=stereo", in, ln * c->speed, P->ar);
             }
-            if (P->m[am].dur > 0 && in >= P->m[am].dur) in = fmod(in, P->m[am].dur);
-            if (o->shared) sa(f, "[a%d_%d]", am, aseen[am]++);
-            else { sa(f, "[%d:a]", add_input(P, o, ins, nins, am, in, ln * c->speed)); in = 0; }
-            sa(f, "atrim=start=%.6f:duration=%.6f,asetpts=PTS-STARTPTS,aresample=%d,"
-                  "aformat=sample_fmts=fltp:channel_layouts=stereo", in, ln * c->speed, P->ar);
             if (c->reverse) sa(f, ",areverse");
-            atempo(f, c->speed);
-            double pitch_val = c->pitch;
-            if (c->npitchk > 1) pitch_val = audio_key_at(c->pitch_t, c->pitch_v, c->npitchk, skip + ln * 0.5);
-            int pitch_commands = c->npitchk > 1;
+            int tape = c->stretch == 4;
+            if (tape) {
+                if (fabs(c->speed - 1) > 1e-6)
+                    sa(f, ",asetrate=%.3f,aresample=%d", P->ar * c->speed, P->ar);
+            } else if (fabs(c->speed - 1) > 1e-6) {
+                const char *form = c->formants && c->stretch <= 2 ? ":formant=preserved" : "";
+                if (P->rubberband && c->stretch == 1) sa(f, ",rubberband=tempo=%.8f:window=long%s", c->speed, form);
+                else if (P->rubberband && c->stretch == 2) sa(f, ",rubberband=tempo=%.8f:window=short%s", c->speed, form);
+                else if (P->rubberband && c->stretch == 3) sa(f, ",rubberband=tempo=%.8f:window=short:transients=smooth", c->speed);
+                else atempo(f, c->speed);
+            }
+            double track_pitch = (c->track >= 1 && c->track <= 512) ? P->track_pitch[c->track - 1] : 0;
+            double event_pitch = c->pitch;
+            if (c->npitchk > 1) event_pitch = audio_key_at(c->pitch_t, c->pitch_v, c->npitchk, skip + ln * 0.5);
+            double pitch_val = (tape ? 0.0 : event_pitch) + track_pitch;
+            int pitch_commands = c->npitchk > 1 && !tape;
             char pitch_file[PATH_MAX] = "";
             if (pitch_commands) {
                 snprintf(pitch_file, sizeof pitch_file, "%s/pitch_%d_%.6f.cmd", workdir, c->line, t0);
                 FILE *pf = fopen(pitch_file, "w");
                 if (!pf) pitch_commands = 0;
                 else {
-                    double r0 = pow(2, audio_key_at(c->pitch_t, c->pitch_v, c->npitchk, skip) / 12);
+                    double r0 = pow(2, (audio_key_at(c->pitch_t, c->pitch_v, c->npitchk, skip) + track_pitch) / 12);
                     for (double kt = 0; kt <= ln + 1e-9; kt += 0.02) {
-                        double pv = audio_key_at(c->pitch_t, c->pitch_v, c->npitchk, skip + kt);
+                        double pv = audio_key_at(c->pitch_t, c->pitch_v, c->npitchk, skip + kt) + track_pitch;
                         fprintf(pf, "%.6f [enter] rubberband@rb%d pitch %.9f;\n", kt, c->line, pow(2, pv / 12));
                     }
                     fclose(pf);
                     sa(f, ",asendcmd=f="); fesc(f, pitch_file);
-                    sa(f, ",rubberband@rb%d=pitch=%.9f", c->line, r0);
+                    sa(f, ",rubberband@rb%d=pitch=%.9f%s", c->line, r0, c->formants ? ":formant=preserved" : "");
                 }
             }
-            if (!pitch_commands && pitch_val) {
+            if (!pitch_commands && fabs(pitch_val) > 1e-9) {
                 double r = pow(2, pitch_val / 12);
-                if (P->rubberband) sa(f, ",rubberband=pitch=%.8f", r);
+                if (P->rubberband) sa(f, ",rubberband=pitch=%.8f%s", r, c->formants && !tape ? ":formant=preserved" : "");
                 else { sa(f, ",asetrate=%.3f,aresample=%d", P->ar * r, P->ar); atempo(f, 1 / r); }
             }
+            int track_inv = (c->track >= 1 && c->track <= 512) ? P->track_invert[c->track - 1] : 0;
+            if (c->invert_phase != track_inv) sa(f, ",volume=-1");
+            if (c->channels == 1) sa(f, ",pan=stereo|c0=c0|c1=c0");
+            else if (c->channels == 2) sa(f, ",pan=stereo|c0=c1|c1=c1");
+            else if (c->channels == 3) sa(f, ",pan=stereo|c0=0.5*c0+0.5*c1|c1=0.5*c0+0.5*c1");
+            else if (c->channels == 4) sa(f, ",pan=stereo|c0=c1|c1=c0");
             if (c->nvolk > 1) {
                 Str ve = {0};
                 audio_vol_expr(&ve, c, skip);
                 sa(f, ",volume=eval=frame:volume='%s'", ve.s);
                 sfree(&ve);
-            } else if (c->vol != 1) sa(f, ",volume=%.4f", c->vol);
+            } else {
+                double gv = c->vol * c->normalize;
+                if (fabs(gv - 1) > 1e-9) sa(f, ",volume=%.6f", gv);
+            }
             if (c->vib_f > 0) sa(f, ",vibrato=f=%g:d=%g", c->vib_f, c->vib_d);
             if (c->trem_f > 0) sa(f, ",tremolo=f=%g:d=%g", c->trem_f, c->trem_d);
             if (c->chorus) sa(f, ",chorus=0.6:0.9:50|60:0.4|0.32:0.25|0.4:2|1.3");
@@ -5656,7 +5875,7 @@ static Clip **visual_list(Project *P, int *n)
 {
     Clip **v = malloc(sizeof(Clip *) * (size_t)(P->nc ? P->nc : 1));
     *n = 0;
-    for (int i = 0; i < P->nc; i++) if (P->c[i].kind != K_AUDIO) v[(*n)++] = &P->c[i];
+    for (int i = 0; i < P->nc; i++) if (P->c[i].kind != K_AUDIO && !P->c[i].mute) v[(*n)++] = &P->c[i];
     qsort(v, (size_t)*n, sizeof *v, cmp_vis);
     return v;
 }
@@ -6326,6 +6545,9 @@ static const char *G_TAKE = "168d206d-2321-11d2-86b0-00c04f8edb8a";
 static const char *G_PITCH = "d54ad82a-efa7-4c24-8c0c-316427a5f209";
 static const char *G_TRACK = "4d6c0749-2316-11d2-86b0-00c04f8edb8a";
 static const char *G_MEDIA = "b28f2d5d-230f-11d2-86af-00c04f8edb8a";
+static const char *G_VEVENT = "fc2b3bcf-7985-11d2-8711-00c04f8edb8a";
+static const char *G_TRACK_AUDIO_FX = "f79298f4-5695-4b17-9ddb-19a0912d39f3";
+static const char *G_TRACK_AUDIO_FX_ITEM = "69d46c25-7f0b-11d2-8717-00c04f8edb8a";
 static const uint8_t SOLID_GEN[16] = {0xfc,0x0d,0xdd,0xd9,0x4f,0x27,0xa7,0x45,0xb8,0x74,0x3d,0x2b,0xcf,0xa6,0x1f,0xe9};
 static const uint8_t TEXT_GEN[16] = {0x9d,0x78,0xe8,0x0f,0x47,0x0c,0x2a,0x44,0xaf,0xb0,0x0d,0xaf,0x97,0x66,0x93,0x17};
 static const char *NEW_SOLID_ID = "{Svfx:com.vegascreativesoftware:solidcolor}";
@@ -6476,6 +6698,8 @@ static int colorcurves_blob(const OfxParam *p, VFx *v)
 typedef struct { int type; long id; char name[128]; double rgba[4]; char text[1024]; char font[128]; int size, align; double px, py; int has_pos;
                  int grad_n; double grad_pos[8], grad_rgb[8][3]; } VGen;  /* type 1 solid 2 text 3 noise 4 gradient */
 
+typedef struct VTake { double offset, remain; long media_id; int reversed; char name[512]; } VTake;
+
 typedef struct {
     int track, kind;                     /* kind: 0 audio, 1 video, 2 other */
     double start, length, offset, rate, pitch;
@@ -6483,11 +6707,22 @@ typedef struct {
     int fade_in_curve, fade_out_curve;
     double level;                        /* event opacity / audio gain (1 = 100%) */
     int reversed;                        /* Vegas reversed subclip */
+    double normalize;                    /* Vegas Normalize gain (0 = off) */
     double afx_pitch; int has_afx_pitch, afx_preserve; /* Sony Pitch Shift plug-in */
     int has_pitch, has_mid, gen;         /* gen: index into gens, or -1 */
     long media_id;
+    double take_remain;                  /* raw take remaining length */
+    int active_take;
+    struct VTake *takes; int ntakes;
     char name[512];                      /* source name; after import: the file path */
     char orig[512];
+    int has_sub, sub_reverse;
+    double sub_start, sub_len;
+    int channels;                        /* 0 both, 1 left, 2 right, 3 combine, 4 swap */
+    int has_audio_props, audio_method, audio_flags, invert_phase;
+    unsigned video_flags;
+    double undersample;                  /* 0 or 1 = full rate */
+    int reduce_interlace;
     VKey *pc; int npc, pcw, pch;
     VFx *fx; int nfx;
     VFx *fx_end; /* parallel end-state effects for tweened clips */
@@ -6497,8 +6732,14 @@ typedef struct {
     int trackfx_done;                    /* track effects were sampled into fx[] */
 } VEv;
 
+typedef struct { long id; char path[2048]; char parent[2048]; char stem[512];
+                 int has_sub, sub_reverse; double sub_start, sub_len; } VMediaRec;
+typedef struct { int track; char plugin[40], name[128]; unsigned words[2]; int unread, bypass;
+                 int has_pitch; double pitch; int preserve; } VAudioTrackFx;
+
 typedef struct { int has, shadow; double x, y, w, h, sh_dx, sh_dy, sh_blur, sh_op; } VTm;
-typedef struct { int has; unsigned a; int b; int plug; double level; int level_has; double avolume; int avolume_has; } VComp;
+typedef struct { int has; unsigned a; int b; int plug; double level; int level_has; double avolume; int avolume_has;
+                 int invert_has, invert; } VComp;
 
 typedef struct {
     const uint8_t *d; size_t n;
@@ -6508,11 +6749,12 @@ typedef struct {
     VFx *tfx[512]; int ntfx[512];          /* track-level video effects */
     VGen *gen; int ngen;
     char (*mname)[512]; char (*mpath)[2048]; int nmedia;
+    VMediaRec *vmedia; int nvmedia;
+    VAudioTrackFx *tafx; int ntafx;
     int proj_w, proj_h; double proj_fps;
     uint32_t proj_version, proj_pixfmt; int video_levels;
     /* walking state */
     int cur; size_t scope_lo, scope_hi; int have_scope;
-    double *pitch_values; int npitch, cap_pitch;
 } Veg;
 
 static uint64_t rd64(const uint8_t *p) { uint64_t v = 0; for (int i = 7; i >= 0; i--) v = v << 8 | p[i]; return v; }
@@ -8300,14 +8542,98 @@ static int find_tracks_cb(Veg *V, const char *g, size_t o, size_t sz, int isl, v
 /* ---- events inside one track */
 typedef struct { int ti; size_t lo, hi; } CollectCtx;
 static int collect_cb(Veg *V, const char *g, size_t o, size_t sz, int isl, void *ctx);
-static void pitch_add(Veg *V, double pitch)
+
+static VAudioTrackFx *tafx_add(Veg *V, int track, const char *plugin, const char *name, unsigned w0, unsigned w1, int unread)
 {
-    if (V->npitch >= V->cap_pitch) {
-        int nc = V->cap_pitch ? V->cap_pitch * 2 : 64;
-        V->pitch_values = xrealloc(V->pitch_values, sizeof(double) * (size_t)nc);
-        V->cap_pitch = nc;
+    if (V->ntafx >= 2048) return NULL;
+    V->tafx = xrealloc(V->tafx, sizeof(VAudioTrackFx) * (size_t)(V->ntafx + 1));
+    VAudioTrackFx *a = &V->tafx[V->ntafx++];
+    memset(a, 0, sizeof *a);
+    a->track = track; a->words[0] = w0; a->words[1] = w1; a->unread = unread;
+    snprintf(a->plugin, sizeof a->plugin, "%s", plugin);
+    snprintf(a->name, sizeof a->name, "%s", name);
+    return a;
+}
+
+/* Sony Pitch Shift settings (format GUID, then semitones, cents, accuracy, preserve, mode, ...). */
+static void audio_fx_pitch_of(const char *plugin, const char *name, const uint8_t *settings, size_t sl,
+                              VAudioTrackFx *a)
+{
+    static const char *PITCH_GUID = "ed1b4100-93be-11d0-aebc-00a0c9053912";
+    int is_pitch = !strcmp(plugin, PITCH_GUID) || ci_contains(name, "pitch shift");
+    if (!is_pitch || !settings || sl < 16 + 0x20) return;
+    const uint8_t *d = settings + 16;
+    int32_t semis = (int32_t)rd32(d), cents = (int32_t)rd32(d + 4);
+    double ratio = rdd(d + 0x18), from_int = semis + cents / 100.0, val = from_int;
+    if (ratio > 0.01 && ratio < 100) {
+        double from_ratio = 12.0 * log2(ratio);
+        if (fabs(from_ratio - from_int) < 0.05) val = from_int;
+        else val = from_ratio;
     }
-    V->pitch_values[V->npitch++] = pitch;
+    a->has_pitch = fabs(val) > 1e-6;
+    a->pitch = val;
+    a->preserve = rd32(d + 0x0c) != 0;
+}
+
+/* VEGAS 5's Audio Track FX item list (0.3.4 discovery). */
+static void parse_old_audio_track_item(Veg *V, int track, const uint8_t *b, size_t bl)
+{
+    char plugin[40] = "", name[128] = "";
+    if (bl >= 0x28 && rd32(b) == 8) {
+        uint32_t stated = rd32(b + 4) + 0x0c;
+        uint32_t units = rd32(b + 0x24);
+        size_t sizes = 0x28 + (size_t)units * 2 + 2;
+        if (units <= 512 && stated <= bl + 7 && rd32(b + 0x0c) + 0x14 == stated && sizes + 8 <= bl &&
+            !(b[sizes - 2] | b[sizes - 1])) {
+            uint32_t s1 = rd32(b + sizes), s2 = rd32(b + sizes + 4);
+            if (s1 == s2 && sizes + 8 + s1 <= stated && stated - (sizes + 8 + s1) <= 7) {
+                guid_str(b + 0x14, plugin);
+                u16_to_utf8(b + 0x28, units * 2, name, sizeof name);
+                VAudioTrackFx *a = tafx_add(V, track, plugin, name, rd32(b + 8), rd32(b + 0x10), 0);
+                size_t avail = bl > sizes + 8 ? bl - (sizes + 8) : 0;
+                if (avail > s1) avail = s1;
+                if (a) audio_fx_pitch_of(plugin, name, b + sizes + 8, avail, a);
+                return;
+            }
+        }
+    }
+    if (bl >= 0x24) { guid_str(b + 0x14, plugin); }
+    tafx_add(V, track, plugin, name, 0, 0, 1);
+}
+
+/* The later Audio Track FX chain record. */
+static void parse_track_audio_chain(Veg *V, int track, const uint8_t *b, size_t bl)
+{
+    if (bl < 0x28) return;
+    uint32_t nameBytes = rd32(b + 0x24);
+    if (nameBytes > 1024) return;
+    size_t format = 0x28 + nameBytes + 8;
+    if (format + 18 > bl) return;
+    uint32_t extra = (uint32_t)b[format + 16] | (uint32_t)b[format + 17] << 8;
+    size_t at = format + 18 + extra + 4;
+    if (at + 8 > bl) return;
+    uint32_t count = rd32(b + at);
+    at += 8;
+    for (uint32_t k = 0; k < count && k < 256 && at + 24 <= bl; k++) {
+        char plugin[40]; guid_str(b + at, plugin);
+        int bypass = rd32(b + at + 16) != 0;
+        uint32_t len = rd32(b + at + 20);
+        if (len > 1024 || at + 24 + len > bl) break;
+        char name[128] = "";
+        u16_to_utf8(b + at + 24, len, name, sizeof name);
+        size_t p = at + 24 + len;
+        if (p + 24 > bl) break;
+        char plugin2[40]; guid_str(b + p, plugin2);
+        if (strcmp(plugin, plugin2)) break;
+        uint32_t size = rd32(b + p + 16);
+        if (p + 24 + size > bl) break;
+        VAudioTrackFx *a = tafx_add(V, track, plugin, name, 0, 0, 0);
+        if (a) {
+            a->bypass = bypass;
+            if (!bypass) audio_fx_pitch_of(plugin, name, b + p + 24, size, a);
+        }
+        at = p + 24 + size;
+    }
 }
 
 static void collect(Veg *V, size_t off, size_t end, int ti)
@@ -8321,16 +8647,6 @@ static int collect_cb(Veg *V, const char *g, size_t o, size_t sz, int isl, void 
     const uint8_t *b = V->d + o + 24;
     size_t bl = sz - 24;
 
-    /* Global pitch-only pass */
-    if (C->ti < 0) {
-        if (!strcmp(g, G_PITCH) && !isl && bl == 40) {
-            double pitch = rdd(b + 20);
-            if (isfinite(pitch) && pitch >= -100.0 && pitch <= 100.0)
-                pitch_add(V, round(pitch * 100.0) / 100.0);
-        }
-        if (isl) collect(V, o + 40, o + sz, -1);
-        return 0;
-    }
 
     VEv *cur = V->cur >= 0 ? &V->ev[V->cur] : NULL;
     if (!strcmp(g, G_EVENT) && bl >= 72) {
@@ -8344,36 +8660,93 @@ static int collect_cb(Veg *V, const char *g, size_t o, size_t sz, int isl, void 
         e->level = 1;
         e->kind = b[71] == 0x20 ? 0 : b[71] == 0x30 ? 1 : 2;
         e->fade_in_curve = e->fade_out_curve = e->kind == 1 ? 4 : 1;
+        e->active_take = bl >= 0x24 ? (int32_t)rd32(b + 0x20) : 0;
         {
-            /* two event layouts: 184-byte chunks and 160-byte ones with the fields 8 bytes earlier */
-            int sh = bl >= 0xb8 ? 0 : 8;
-            if (bl >= (size_t)(0x70 - sh)) {
-                float lv = rdf(b + 0x6c - sh);
-                if (lv >= 0 && lv <= 16) e->level = lv;
-            }
-            if (bl >= (size_t)(0x7c - sh)) {
-                int ci = (int32_t)rd32(b + 0x74 - sh), co = (int32_t)rd32(b + 0x78 - sh);
+            uint32_t evflags = bl >= 8 ? rd32(b + 4) : 0;
+            uint32_t cb = bl >= 4 ? rd32(b) : 0;
+            uint32_t nb = bl >= 0x28 ? rd32(b + 0x24) : 0;
+            size_t tail = (size_t)cb + nb;
+            int tailok = cb >= 0x10 && (size_t)cb <= bl && (size_t)nb <= bl &&
+                         tail + 0x38 <= bl && rd32(b + tail) == 0x48;
+            if (tailok) {
+                float lv = rdf(b + tail + 0x0c);
+                if (isfinite(lv) && lv >= 0 && lv <= 16) e->level = lv;
+                if (evflags & 0x200) {
+                    float ng = rdf(b + tail + 0x10);
+                    if (isfinite(ng) && ng > 0 && ng <= 1000) e->normalize = ng;
+                }
+                int ci = (int32_t)rd32(b + tail + 0x14), co = (int32_t)rd32(b + tail + 0x18);
                 if (ci == 1 || ci == 2 || ci == -2 || ci == 4 || ci == -4) e->fade_in_curve = ci;
                 if (co == 1 || co == 2 || co == -2 || co == 4 || co == -4) e->fade_out_curve = co;
-            }
-            if (bl >= (size_t)(0x98 - sh) && (e->kind == 0 || e->kind == 1)) {
-                e->fade_in = (double)rd64(b + 0x88 - sh) / V->tu;
-                e->fade_out = (double)rd64(b + 0x90 - sh) / V->tu;
-                if (e->fade_in > e->length) e->fade_in = e->length;
-                if (e->fade_out > e->length) e->fade_out = e->length;
+                if (e->kind == 0 || e->kind == 1) {
+                    e->fade_in = (double)rd64(b + tail + 0x28) / V->tu;
+                    e->fade_out = (double)rd64(b + tail + 0x30) / V->tu;
+                    if (e->fade_in > e->length) e->fade_in = e->length;
+                    if (e->fade_out > e->length) e->fade_out = e->length;
+                }
+            } else {
+                /* older layouts: 160-byte chunks stored the fields 8 bytes earlier */
+                int sh = bl >= 0xb8 ? 0 : 8;
+                if (bl >= (size_t)(0x70 - sh)) {
+                    float lv = rdf(b + 0x6c - sh);
+                    if (lv >= 0 && lv <= 16) e->level = lv;
+                }
+                if ((evflags & 0x200) && bl >= (size_t)(0x78 - sh)) {
+                    float ng = rdf(b + 0x70 - sh);
+                    if (isfinite(ng) && ng > 0 && ng <= 1000) e->normalize = ng;
+                }
+                if (bl >= (size_t)(0x7c - sh)) {
+                    int ci = (int32_t)rd32(b + 0x74 - sh), co = (int32_t)rd32(b + 0x78 - sh);
+                    if (ci == 1 || ci == 2 || ci == -2 || ci == 4 || ci == -4) e->fade_in_curve = ci;
+                    if (co == 1 || co == 2 || co == -2 || co == 4 || co == -4) e->fade_out_curve = co;
+                }
+                if (bl >= (size_t)(0x98 - sh) && (e->kind == 0 || e->kind == 1)) {
+                    e->fade_in = (double)rd64(b + 0x88 - sh) / V->tu;
+                    e->fade_out = (double)rd64(b + 0x90 - sh) / V->tu;
+                    if (e->fade_in > e->length) e->fade_in = e->length;
+                    if (e->fade_out > e->length) e->fade_out = e->length;
+                }
             }
         }
         V->cur = V->nev++;
         V->scope_lo = C->lo; V->scope_hi = C->hi; V->have_scope = 1;
     } else if (!strcmp(g, G_TAKE) && cur && bl >= 42) {
-        cur->offset = (double)rd64(b + 16) / V->tu;
-        cur->media_id = rd32(b + 36); cur->has_mid = 1;
-        u16_to_utf8(b + 42, bl - 42, cur->name, sizeof cur->name);
-        rstrip_ws(cur->name);
-        if (ci_contains(cur->name, "(reversed)")) cur->reversed = 1;
-    } else if (!strcmp(g, G_PITCH) && cur && bl == 240) {
-        double r = rdd(b + 206);
-        if (r > 0.01 && r < 100) { cur->pitch = round(12 * log2(r) * 100) / 100; cur->has_pitch = cur->pitch != 0; }
+        cur->takes = xrealloc(cur->takes, sizeof(VTake) * (size_t)(cur->ntakes + 1));
+        VTake *tk = &cur->takes[cur->ntakes++];
+        memset(tk, 0, sizeof *tk);
+        tk->offset = (double)rd64(b + 16) / V->tu;
+        tk->remain = (double)(int64_t)rd64(b + 24) / V->tu;
+        tk->media_id = (long)rd32(b + 36);
+        u16_to_utf8(b + 42, bl - 42, tk->name, sizeof tk->name);
+        rstrip_ws(tk->name);
+        if (ci_contains(tk->name, "(reversed)")) tk->reversed = 1;
+    } else if (!strcmp(g, G_PITCH) && !isl && cur && bl >= 0x10) {
+        cur->has_audio_props = 1;
+        uint32_t ch = rd32(b + 4);
+        cur->channels = ch == 1001 ? 2 : ch == 1002 ? 1 : ch == 1005 ? 3 : ch == 1006 ? 4 : 0;
+        cur->audio_flags = (int)rd32(b + 8);
+        cur->audio_method = (int)rd32(b + 0x0c);
+        uint32_t psize = rd32(b);
+        size_t pitch_at = psize >= 0x1c ? 0x14 : 0x10;
+        if (pitch_at + 8 <= bl) {
+            double pv = rdd(b + pitch_at);
+            if (isfinite(pv) && pv >= -100.0 && pv <= 100.0) {
+                if (pv > 36.0) pv = 36.0;
+                if (pv < -36.0) pv = -36.0;
+                cur->pitch = pv; cur->has_pitch = fabs(pv) > 0.0001;
+            }
+        }
+    } else if (!strcmp(g, G_VEVENT) && !isl && cur && bl >= 0x50) {
+        cur->video_flags = rd32(b + 4);
+        if (cur->video_flags & 0x100) cur->reduce_interlace = 1;
+        if (bl >= 0x80) {
+            double u = rdd(b + 0x78);
+            if (isfinite(u) && u > 0 && u < 1) cur->undersample = u;
+        }
+    } else if (!strcmp(g, G_TRACK_AUDIO_FX_ITEM) && C->ti >= 0) {
+        parse_old_audio_track_item(V, C->ti, b, bl);
+    } else if (!strcmp(g, G_TRACK_AUDIO_FX) && C->ti >= 0 && !isl) {
+        parse_track_audio_chain(V, C->ti, b, bl);
     } else if (!strncmp(g, "b66a95ce", 8) && cur && V->have_scope && o >= V->scope_lo && o < V->scope_hi) {
         parse_afx_chain_tved(b, bl, cur);
     } else if (!strncmp(g, "884bacff", 8) && cur) {
@@ -8426,6 +8799,7 @@ static int collect_cb(Veg *V, const char *g, size_t o, size_t sz, int isl, void 
         VComp *cp = &V->comp[C->ti];
         double vol = rdf(b + 0x0c);  /* audio track volume, linear gain */
         if (vol >= 0 && vol <= 4.5) { cp->avolume = vol; cp->avolume_has = 1; }
+        if (bl >= 0x200) { cp->invert_has = 1; cp->invert = rd32(b + 0x1fc) != 0; }
     } else if (!strncmp(g, "cd6915d8", 8) && bl >= 136 && C->ti < 512) {
         VTm *t = &V->tm[C->ti];
         t->has = 1; t->x = rdd(b + 88); t->y = rdd(b + 96); t->w = rdd(b + 120); t->h = rdd(b + 128);
@@ -8529,6 +8903,71 @@ static int rtf_align(const char *rtf)
     return 0;
 }
 
+static int add_media(Veg *V, const char *path);
+
+static void media_stem(const char *path, char *out, size_t n)
+{
+    const char *base = strrchr(path, '\\');
+    const char *slash = strrchr(path, '/');
+    if (slash > base) base = slash;
+    base = base ? base + 1 : path;
+    snprintf(out, n, "%.*s", (int)(n - 1), base);
+    char *dot = strrchr(out, '.');
+    if (dot) *dot = 0;
+}
+
+/* META:\SubClip\{parent path} (n)[start][length][reverse], times in 100 ns ticks. */
+static int parse_subclip_path(const char *path, char *parent, size_t pn, double *start, double *len, int *rev)
+{
+    const char *p = path;
+    if (strncasecmp(p, "META:\\SubClip\\{", 15) != 0) return 0;
+    p += 15;
+    const char *close = strchr(p, '}');
+    if (!close || close == p) return 0;
+    size_t pl = (size_t)(close - p);
+    if (pl >= pn) pl = pn - 1;
+    memcpy(parent, p, pl); parent[pl] = 0;
+    const char *q = close + 1;
+    while (*q == ' ' || *q == '\t') q++;
+    if (*q == '(') { q++; while (isdigit((unsigned char)*q)) q++; if (*q == ')') q++; }
+    double fields[4] = {0, 0, 0, 0};
+    int nf = 0;
+    while (*q == '[' && nf < 4) {
+        q++;
+        char *end;
+        errno = 0;
+        long long v = strtoll(q, &end, 10);
+        if (end == q || *end != ']') return 0;
+        fields[nf++] = (double)v;
+        q = end + 1;
+    }
+    if (nf < 2) return 0;
+    *start = fields[0]; *len = fields[1]; *rev = nf > 2 && fields[2] == 1;
+    return 1;
+}
+
+static void vmedia_add(Veg *V, long id, const char *path)
+{
+    for (int i = 0; i < V->nvmedia; i++) if (V->vmedia[i].id == id) return;
+    V->vmedia = xrealloc(V->vmedia, sizeof(VMediaRec) * (size_t)(V->nvmedia + 1));
+    VMediaRec *m = &V->vmedia[V->nvmedia++];
+    memset(m, 0, sizeof *m);
+    m->id = id;
+    snprintf(m->path, sizeof m->path, "%s", path);
+    char parent[2048] = "";
+    double st = 0, ln = 0; int rev = 0;
+    if (parse_subclip_path(path, parent, sizeof parent, &st, &ln, &rev)) {
+        m->has_sub = 1;
+        snprintf(m->parent, sizeof m->parent, "%s", parent);
+        m->sub_start = st / V->tu;
+        m->sub_len = ln / V->tu;
+        m->sub_reverse = rev;
+    } else if (strncasecmp(path, "META:\\", 6) != 0 && strstr(path, ":\\")) {
+        snprintf(m->parent, sizeof m->parent, "%s", path);
+    }
+    media_stem(m->parent, m->stem, sizeof m->stem);
+}
+
 static int media_cb(Veg *V, const char *g, size_t o, size_t sz, int isl, void *ctx);
 static int media_cb(Veg *V, const char *g, size_t o, size_t sz, int isl, void *ctx)
 {
@@ -8536,6 +8975,15 @@ static int media_cb(Veg *V, const char *g, size_t o, size_t sz, int isl, void *c
     if (!strcmp(g, G_MEDIA)) {
         const uint8_t *b = V->d + o + 24;
         size_t bl = sz - 24;
+        if (bl >= 0x40) {
+            uint32_t cb = rd32(b), plen = rd32(b + 0x24);
+            long id = (long)rd32(b + 0x3c);
+            if (cb >= 0x18 && cb <= bl && plen <= bl - cb && plen <= 4096) {
+                char path[2048];
+                u16_to_utf8(b + cb, plen, path, sizeof path);
+                if (path[0]) vmedia_add(V, id, path);
+            }
+        }
         const uint8_t *m = mem_find(b, bl, MEDIA_ID_MARK, 12);
         if (m && bl >= 0x200 && (size_t)(m - b) + 16 <= bl) {
             VGen G;
@@ -8630,7 +9078,7 @@ static int media_cb(Veg *V, const char *g, size_t o, size_t sz, int isl, void *c
 /* ---- media paths: drive-letter paths found in ASCII / UTF-16 text runs */
 static const char *MEDIA_EXTS[] = {"mp4", "mov", "mkv", "avi", "wmv", "m4v", "mpg", "mpeg", "mts", "m2ts", "wav", "mp3",
                                    "m4a", "aac", "flac", "ogg", "wma", "png", "jpg", "jpeg", "bmp", "gif", NULL};
-static void add_media(Veg *V, const char *path)
+static int add_media(Veg *V, const char *path)
 {
     const char *base = strrchr(path, '\\');
     base = base ? base + 1 : path;
@@ -8638,12 +9086,12 @@ static void add_media(Veg *V, const char *path)
     snprintf(stem, sizeof stem, "%.511s", base);
     char *dot = strrchr(stem, '.');
     if (dot) *dot = 0;
-    for (int i = 0; i < V->nmedia; i++) if (!strcmp(V->mname[i], stem)) return;   /* first one wins */
+    for (int i = 0; i < V->nmedia; i++) if (!strcmp(V->mname[i], stem)) return i;   /* first one wins */
     V->mname = xrealloc(V->mname, sizeof *V->mname * (size_t)(V->nmedia + 1));
     V->mpath = xrealloc(V->mpath, sizeof *V->mpath * (size_t)(V->nmedia + 1));
     snprintf(V->mname[V->nmedia], 512, "%s", stem);
     snprintf(V->mpath[V->nmedia], 2048, "%s", path);
-    V->nmedia++;
+    return V->nmedia++;
 }
 static void paths_in(Veg *V, const char *s)
 {
@@ -8693,6 +9141,55 @@ static void scan_media_paths(Veg *V)
                 free(s);
             }
             i = j + 2;
+        }
+    }
+}
+
+/* Resolve takes to their media entries, applying subclip ranges and reversed-subclip offsets. */
+static void resolve_veg_media(Veg *V)
+{
+    for (int k = 0; k < V->nvmedia; k++) {
+        VMediaRec *m = &V->vmedia[k];
+        if (!m->has_sub) continue;
+        if (m->sub_start > 0 && m->sub_len > m->sub_start) {
+            int any = 0, all = 1;
+            for (int i = 0; i < V->nev && all; i++) {
+                VEv *e = &V->ev[i];
+                double rate = e->rate > 0 ? e->rate : 1;
+                for (int j = 0; j < e->ntakes; j++) {
+                    VTake *tk = &e->takes[j];
+                    if (tk->media_id != m->id || tk->remain <= 0) continue;
+                    any = 1;
+                    if (fabs((tk->offset + tk->remain) * rate - (m->sub_len - m->sub_start)) > 0.001) { all = 0; break; }
+                }
+            }
+            if (any && all) m->sub_len -= m->sub_start;
+        }
+    }
+    for (int i = 0; i < V->nev; i++) {
+        VEv *e = &V->ev[i];
+        if (!e->has_mid) continue;
+        VMediaRec *m = NULL;
+        for (int k = 0; k < V->nvmedia; k++)
+            if (V->vmedia[k].id == e->media_id) { m = &V->vmedia[k]; break; }
+        if (!m) continue;
+        if (m->has_sub) {
+            int mi = add_media(V, m->parent);
+            if (mi >= 0) snprintf(e->name, sizeof e->name, "%s", V->mname[mi]);
+            double rate = e->rate > 0 ? e->rate : 1;
+            double take_off = e->offset;
+            if (m->sub_reverse) {
+                double source_base = m->sub_start + m->sub_len - take_off * rate;
+                e->offset = source_base / rate - e->length;
+                e->reversed = 1;
+            } else {
+                e->offset = m->sub_start / rate + take_off;
+            }
+            e->has_sub = 1; e->sub_reverse = m->sub_reverse;
+            e->sub_start = m->sub_start; e->sub_len = m->sub_len;
+        } else if (m->parent[0]) {
+            int mi = add_media(V, m->parent);
+            if (mi >= 0) snprintf(e->name, sizeof e->name, "%s", V->mname[mi]);
         }
     }
 }
@@ -8750,19 +9247,20 @@ static int load_veg(Veg *V, const char *file, double tu)
         collect(V, T.o[t] + 40, T.o[t] + T.sz[t], t);
     }
 
-    V->npitch = 0;
-    kids(V, 0, V->n, collect_cb, &(CollectCtx){ -1, 0, V->n });
-
-    /* Associate pitch #N with audio event #N in project/file order. */
-    int pi = 0;
-    for (int i = 0; i < V->nev && pi < V->npitch; i++) {
-        if (V->ev[i].kind != 0) continue;
-        V->ev[i].pitch = V->pitch_values[pi++];
-        V->ev[i].has_pitch = fabs(V->ev[i].pitch) > 0.0001;
+    /* The active take of each event.  A take also carries the event's media name. */
+    for (int i = 0; i < V->nev; i++) {
+        VEv *e = &V->ev[i];
+        int ti = (e->active_take >= 0 && e->active_take < e->ntakes) ? e->active_take : 0;
+        if (ti < e->ntakes) {
+            VTake *tk = &e->takes[ti];
+            e->offset = tk->offset;
+            e->take_remain = tk->remain;
+            e->media_id = tk->media_id;
+            e->has_mid = 1;
+            e->reversed = tk->reversed;
+            snprintf(e->name, sizeof e->name, "%s", tk->name);
+        }
     }
-    free(V->pitch_values);
-    V->pitch_values = NULL;
-    V->npitch = V->cap_pitch = 0;
 
     kids(V, 0, V->n, media_cb, NULL);
     for (int i = 0; i < V->nev; i++) {
@@ -8771,6 +9269,7 @@ static int load_veg(Veg *V, const char *file, double tu)
         for (int g = 0; g < V->ngen; g++) if (V->gen[g].id == e->media_id) { e->gen = g; break; }
     }
     scan_media_paths(V);
+    resolve_veg_media(V);
     return 1;
 }
 
@@ -10051,6 +10550,15 @@ static char *veg_to_tved(const char *vegfile, VegOpt *O)
         sa(&lines, "video %d %.6f %.6f %s in=%.6f", t, e->start, e->length, mn, O->src_offset + e->offset * rate);
         if (fabs(rate - 1) > 1e-9) sa(&lines, " speed=%.6f", rate);
         if (e->reversed) sa(&lines, " reverse=1");
+        if (e->has_sub) {
+            double lo = e->offset * rate, hi = lo + e->length * rate;
+            double over = fmax(e->sub_start - lo, hi - (e->sub_start + e->sub_len));
+            int subloop = over > rate / fps;
+            sa(&lines, " clip=%.6f,%.6f loop=%d", e->sub_start, e->sub_len, subloop ? 1 : 0);
+        }
+        if (e->undersample > 0 && e->undersample < 1)
+            sa(&lines, " undersample=%.6f", e->undersample);
+        if (e->reduce_interlace) sa(&lines, " interlace=1");
         if (e->has_fxspan) sa(&lines, " fxspan=%.9f,%.9f", e->fx_off, e->fx_dur);
         int fh = tfh, fv = tfv;
         int haspc = e->npc && !O->no_pancrop &&
@@ -10094,6 +10602,19 @@ static char *veg_to_tved(const char *vegfile, VegOpt *O)
             avol *= V.comp[e->track].avolume;
         if (fabs(rate - 1) > 1e-9) sa(&alines, " speed=%.6f", rate);
         if (e->reversed) sa(&alines, " reverse=1");
+        if (e->has_sub) {
+            double lo = e->offset * rate, hi = lo + e->length * rate;
+            double over = fmax(e->sub_start - lo, hi - (e->sub_start + e->sub_len));
+            int subloop = over > rate / fps;
+            sa(&alines, " clip=%.6f,%.6f loop=%d", e->sub_start, e->sub_len, subloop ? 1 : 0);
+        }
+        if (e->normalize > 0 && fabs(e->normalize - 1) > 1e-6) sa(&alines, " normalize=%.6f", e->normalize);
+        if (e->channels) {
+            const char *cn = e->channels == 1 ? "left" : e->channels == 2 ? "right" :
+                             e->channels == 3 ? "combine" : e->channels == 4 ? "swap" : "both";
+            sa(&alines, " channels=%s", cn);
+        }
+        if (e->invert_phase) sa(&alines, " invertphase=1");
         double apitch = e->has_pitch ? e->pitch : 0;
         if (e->has_afx_pitch) apitch += e->afx_pitch;
         if (fabs(apitch) > 1e-6) sa(&alines, " pitch=%.4f", apitch);
@@ -10108,6 +10629,16 @@ static char *veg_to_tved(const char *vegfile, VegOpt *O)
     sa(&out, "# edit freely; `tved check` validates, `tved frame FILE TIME out.png` previews a frame\n");
     sa(&out, "size %dx%d\nfps %g\nrate %d\npitch %s\nlength %.6f\n", W, H, fps, ar, O->no_rubberband ? "resample" : "rubberband", total);
     if (O->font) { char fp[2048]; abs_path(O->font, fp, sizeof fp); sa(&out, "font "); quote_tved(&out, fp); sa(&out, "\n"); }
+    double track_pitch_sum[512] = {0};
+    for (int i = 0; i < V.ntafx; i++) {
+        VAudioTrackFx *a = &V.tafx[i];
+        if (a->has_pitch && !a->bypass && a->track >= 0 && a->track < 512)
+            track_pitch_sum[a->track] += a->pitch;
+    }
+    for (int t = 0; t < 512; t++) {
+        if (fabs(track_pitch_sum[t]) > 1e-6) sa(&out, "trackpitch %d %.6f\n", t + 1, track_pitch_sum[t]);
+        if (V.comp[t].invert_has && V.comp[t].invert) sa(&out, "trackinvert %d 1\n", t + 1);
+    }
     sa(&out, "\n");
     for (int i = 0; i < nm; i++) { sa(&out, "media %s ", mnames[i]); quote_tved(&out, mpaths[i]); sa(&out, "\n"); }
     sa(&out, "\n# video (higher track = drawn on top)\n%s\n# audio\n%s", lines.s ? lines.s : "", alines.s ? alines.s : "");
@@ -10115,6 +10646,17 @@ static char *veg_to_tved(const char *vegfile, VegOpt *O)
     if (!O->quiet) {
         printf("%s: %dx%d, %g fps, %.3f s, %d video + %d audio clips\n", vb ? vb + 1 : vegfile, W, H, fps, total, nv, na);
         if (listing.s) printf("sources:\n%s", listing.s);
+        int nsub = 0;
+        for (int i = 0; i < V.nvmedia; i++) if (V.vmedia[i].has_sub) nsub++;
+        if (nsub) printf("Vegas subclips: %d (ranges and reverse direction)\n", nsub);
+        if (V.ntafx) {
+            printf("Vegas audio track FX read: %d (Pitch Shift maps to trackpitch; others kept for reference, not processed)\n", V.ntafx);
+            for (int i = 0; i < V.ntafx && i < 64; i++) {
+                VAudioTrackFx *a = &V.tafx[i];
+                printf("  track %d: %s%s%s\n", a->track + 1, a->name[0] ? a->name : a->plugin,
+                       a->bypass ? " (bypassed)" : "", a->unread ? " (unread)" : "");
+            }
+        }
         for (int i = 0; i < nfd; i++) printf("Vegas effects copied: %s on %d clip(s)\n", fxdone[i].key, fxdone[i].n);
         if (nfnoop) {
             printf("Vegas effects suppressed (no visible change): %d effect(s)\n", count_total(fxnoop, nfnoop));
@@ -10138,8 +10680,11 @@ static char *veg_to_tved(const char *vegfile, VegOpt *O)
         sa(&rep, "- Format: %dx%d, %g fps, %.3f s\n", W, H, fps, total);
         sa(&rep, "- Copied effects: %d application(s)\n", count_total(fxdone, nfd));
         sa(&rep, "- Suppressed/no-op effects: %d application(s)\n", count_total(fxnoop, nfnoop));
-        sa(&rep, "- Unsupported effects: %d application(s)\n\n", count_total(fxskip, nfs));
-        sa(&rep, "## Suppressed / no-op effects\n\n");
+        sa(&rep, "- Unsupported effects: %d application(s)\n", count_total(fxskip, nfs));
+        if (V.ntafx) {
+            sa(&rep, "- Audio track FX read (not processed): %d\n", V.ntafx);
+        }
+        sa(&rep, "\n## Suppressed / no-op effects\n\n");
         if (nfnoop) {
             sa(&rep, "| Kind | Track | Time (s) | Effect | Preset | Plugin | Reason |\n");
             sa(&rep, "|---|---:|---:|---|---|---|---|\n%s\n", noop_rows.s ? noop_rows.s : "");
@@ -10149,6 +10694,15 @@ static char *veg_to_tved(const char *vegfile, VegOpt *O)
             sa(&rep, "| Kind | Track | Time (s) | Effect | Preset | Plugin | Reason |\n");
             sa(&rep, "|---|---:|---:|---|---|---|---|\n%s\n", skip_rows.s ? skip_rows.s : "");
         } else sa(&rep, "None.\n");
+        if (V.ntafx) {
+            sa(&rep, "\n## Audio track FX\n\nRead from the project and kept for reference; Pitch Shift maps to `trackpitch`, the others are not processed.\n\n");
+            sa(&rep, "| Track | Effect | Plugin |\n|---:|---|---|\n");
+            for (int i = 0; i < V.ntafx; i++) {
+                VAudioTrackFx *a = &V.tafx[i];
+                sa(&rep, "| %d | %s%s | %s |\n", a->track + 1, a->name[0] ? a->name : a->plugin,
+                   a->unread ? " (unread)" : a->bypass ? " (bypassed)" : "", a->plugin);
+            }
+        }
         char rp[2100];
         abs_path(O->fx_report, rp, sizeof rp);
         if (write_file(rp, rep.s)) {
@@ -10266,6 +10820,17 @@ static int veg_info(const char *file, double tu)
     if (!load_veg(&V, file, tu)) return 1;
     printf("%s\n  project: %dx%d, %g fps\n  sources:\n", file, V.proj_w, V.proj_h, V.proj_fps);
     for (int i = 0; i < V.nmedia; i++) printf("    %-36s %s\n", V.mname[i], V.mpath[i]);
+    int nsub = 0;
+    for (int i = 0; i < V.nvmedia; i++) if (V.vmedia[i].has_sub) nsub++;
+    if (nsub) {
+        printf("  subclips:\n");
+        for (int i = 0; i < V.nvmedia; i++) {
+            VMediaRec *m = &V.vmedia[i];
+            if (!m->has_sub) continue;
+            printf("    %s: %.3f-%.3f s%s\n", m->stem, m->sub_start, m->sub_start + m->sub_len,
+                   m->sub_reverse ? " (reversed)" : "");
+        }
+    }
     int maxt = -1;
     for (int i = 0; i < V.nev; i++) if (V.ev[i].track > maxt) maxt = V.ev[i].track;
     printf("  tracks (first = in front in Vegas):\n");
@@ -10303,6 +10868,14 @@ static int veg_info(const char *file, double tu)
                 printf(" align %s\n", G->align == 1 ? "left" : G->align == 2 ? "right" : "center");
             }
             else printf("    noise texture\n");
+        }
+    }
+    if (V.ntafx) {
+        printf("  audio track FX (VEGAS format %s):\n", V.proj_version < 0x80000 ? "5" : "chain");
+        for (int i = 0; i < V.ntafx; i++) {
+            VAudioTrackFx *a = &V.tafx[i];
+            printf("    track %d: %s%s [%s]\n", a->track + 1,
+                   a->name[0] ? a->name : a->plugin, a->unread ? " (unread)" : "", a->plugin);
         }
     }
     int fx = 0;
@@ -10441,6 +11014,8 @@ static void usage(void)
          "\n"
          "project lines:\n"
          "  size WxH | fps N | rate HZ | font FILE | pitch resample|rubberband | background COLOR | length T\n"
+         "  trackpitch TRACK SEMITONES             pitch an audio track (1..512, +/-36)\n"
+         "  trackinvert TRACK 0|1                  invert phase of an audio track\n"
          "  media NAME FILE\n"
          "  outputfx \"NAME[:numbers]\"                project-wide video output effect (after compositing)\n"
          "  video|audio|av TRACK START LENGTH MEDIA  [in= speed= reverse=1 pitch= vol= x= y= w= h= opacity=\n"
@@ -10455,6 +11030,15 @@ static void usage(void)
          "  vol    volume (1 = unchanged)              volkey=T,V;T,V  animated audio gain\n"
          "  pitchkey=T,S;T,S  animated pitch in semitones (smooth with pitch rubberband)\n"
          "  multipitch=S1,S2,...  multi-voice pitch mix (needs --enable-multipitch)\n"
+         "  clip=START,LENGTH  source range the clip is held to (subclip); loop=1 repeats it\n"
+         "  loop=0  do not repeat past the source or subclip (picture holds, sound ends)\n"
+         "  mute=1  show/play nothing   locked=1  protect the clip in the TUI editor\n"
+         "  normalize=GAIN  extra linear audio gain (VEGAS Normalize)\n"
+         "  channels=both|left|right|combine|swap   audio event channels\n"
+         "  invertphase=1  flip audio polarity        stretch=smooth|deep|quick|pieces|none\n"
+         "  formants=preserved|shifted  keep formants while shifting pitch (rubberband)\n"
+         "  interlace=1  reduce interlace flicker (1-2-1 lines)\n"
+         "  undersample=RATE  show that share of frames, each held (0..1; 0.5 = every other)\n"
          "  x y w h  where the clip's frame goes (default: the whole frame). The picture is fitted\n"
          "         inside keeping its shape; the rest is see-through, so lower tracks show\n"
          "  win    Pan/Crop like Vegas: the part of the source to show, centre x,y and width,height\n"
@@ -11825,6 +12409,10 @@ static Clip *ed_clip(Ed *E)
         int i = clip_for_line(E, E->sel_line, 1);
         if (i < 0) return NULL;
         E->sel_clip = i;
+    }
+    if (E->P.c[E->sel_clip].locked) {
+        ed_msg(E, "the selected clip is locked (locked=1); edit the project text to unlock it");
+        return NULL;
     }
     return &E->P.c[E->sel_clip];
 }

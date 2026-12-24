@@ -23,7 +23,7 @@ It also includes a VEGAS-style TUI with a live preview, timeline, clip trimming,
 ## Features
 
 - **Plain-text projects** — readable, scriptable, and easy to edit by hand.
-- **VEGAS `.veg` import** — tracks, clips, Pan/Crop, Track Motion 2D shadows, text placement, fades, speed, reverse, pitch, solid/text/noise/color-gradient generators, light flares, and effect chains.
+- **VEGAS `.veg` import** — tracks, clips, active takes, subclips (ranges, reverse offsets, repeats), Pan/Crop, Track Motion 2D shadows, text placement, fades, speed, reverse, pitch, Normalize gain, channels, Reduce Interlace Flicker, Undersample, track polarity, solid/text/noise/color-gradient generators, light flares, and effect chains. VEGAS 5 Audio Track FX lists and later Audio Track FX chains are read; Pitch Shift on a track becomes `trackpitch`, and other track effects are reported.
 - **VEGAS effects** — Color Curves, Levels, HSL, Color Corrector, Chroma Keyer, Gradient Map, blurs, Threshold, Cookie Cutter, Spherize, Pinch/Punch, Mirror, Deform, Convolution, Unsharp Mask, Pixelate, Radial Pixelate, Add Noise, Line Sync, Min and Max, Layer Dimensionality, Defocus, AutoLooks (approximate), TV Simulator, Film Effects, News Print, Light Rays, Border, Bump Map, Lens Flare, Crop, Timecode, and more.
 - **NewBlue effects** — AE Ghost, AE Line Drawing, Colored Pencil, LE Glow Pro, ME Wiggle, V4 Fish Eye, AE DuoChrome, and STRipple (Sapphire `S_WarpWaves` uses the same ripple).
 - **Exact VEGAS warps** — Pinch/Punch, Spherize, Swirl, Wave, and the Sapphire/NewBlue radial ripple use the original ffmpeg `geq` formulas, including subpixel sampling and the plug-in coordinate conventions. Pinch/Punch, Spherize, and Swirl follow VEGAS Scaling semantics (1.0 reaches the frame edge, 0.5 is half frame). Wave also takes per-axis speed, frequency, amplitude, and phase, with optional separate passes and no-pixel-clipping. These are CPU-heavy; preview short sections while tuning them.
@@ -31,7 +31,7 @@ It also includes a VEGAS-style TUI with a live preview, timeline, clip trimming,
 - **Keyframed effect import** — `--enable-extra-keyframes` linearly tweens animated OFX parameters and legacy effect keyframes (including HSL, Pinch/Punch, Wave, TV Simulator, Swirl and Spherize) directly in the renderer, plus Pan/Crop and track effects. Point effects use per-frame interpolated LUTs; other supported effects use time expressions, avoiding one-clip-per-frame explosions.
 - **Third-party import approximations** — NewBlue, Sapphire, Boris FX, Red Giant, and HitFilm plugins map to the closest native tved effect instead of being dropped.
 - **3D Shadow** — a floor-level shadow/extrusion card for layered roomscan-style panels.
-- **Audio effects** — vibrato, tremolo, echo, reverb, chorus, flanger, phaser, bitcrush, EQ, filters, fades, and multi-voice pitch mixing.
+- **Audio effects and switches** — vibrato, tremolo, echo, reverb, chorus, flanger, phaser, bitcrush, EQ, filters, fades, multi-voice pitch mixing, channels (left/right/combine/swap), invert phase, Normalize gain, five stretch methods (`smooth`, `deep`, `quick`, `pieces`, `none`), formant preservation, and event/track pitch. Video events support Mute, Lock, Loop/subclips, Reduce Interlace Flicker and Undersampling.
 - **Terminal timeline editor** — VEGAS-like layout, live preview, mouse and keyboard editing.
 - **Fast ffmpeg rendering** — chunked, optionally parallel, with hardware encoder support.
 - **Single C file** — no build system, no runtime dependencies beyond ffmpeg/ffprobe.
@@ -111,6 +111,24 @@ color 3 1   0.5 #ffffff opacity=0.35 blend=addition
 ```
 
 Each video/audio line has a track, start time, length, and media name. Extra options control the in-point, speed, reverse playback, pitch, volume, placement, fades, and effects. Audio keyframes can be written with `volkey=T,V;T,V` and `pitchkey=T,S;T,S`; volume is frame-smooth and pitch is lerped every 20 ms through ffmpeg rubberband.
+
+### Event switches, subclips and audio options
+
+```text
+trackpitch 2 3          # pitch audio track 2 up 3 semitones
+trackinvert 2 1         # invert the phase of audio track 2
+
+video 1 0 4 clip in=0.5 clip=0.5,1.5 loop=1
+video 2 0 4 clip in=0.5 clip=0.5,1.5 loop=0 reverse=1
+audio 1 0 4 clip normalize=0.5 channels=swap invertphase=1 stretch=deep formants=preserved pitch=2
+audio 2 0 4 clip mute=1 locked=1
+```
+
+- `clip=START,LENGTH` holds a clip to a source range (seconds in the file). With `loop=1` it repeats that range; with `loop=0` it stops at the range, holding the last video frame and ending the sound. Plain clips with `loop=0` are also not repeated.
+- `mute=1` hides and silences a clip; `locked=1` protects it from edits in the TUI editor.
+- `normalize=GAIN` multiplies audio gain by the measured/entered Normalize value. `channels=both|left|right|combine|swap` sets the stereo mapping; `invertphase=1` flips polarity.
+- `stretch=smooth|deep|quick|pieces|none` chooses the audio stretch method. `none` is tape speed (pitch follows speed and the event's own pitch does nothing); the other methods use ffmpeg `rubberband` when available (otherwise `atempo`). `formants=preserved` keeps formants while shifting pitch.
+- `interlace=1` reduces interlace flicker with a 1-2-1 line blend before Pan/Crop and effects. `undersample=RATE` (0..1) shows only that share of frames, each held; `0.5` is every other frame.
 
 For multi-voice pitch mixing, add semitones to an audio or `av` clip. It needs `--enable-multipitch` and the external `multipitch` executable:
 
@@ -245,7 +263,9 @@ Useful import options:
 - `--enable-extra-keyframes` — import animated OFX and legacy effect keyframes as linearly tweened clips (including HSL, blur, spherize, Pinch/Punch, Wave, Swirl, Spherize and TV Simulator); point effects use per-frame interpolated LUTs and spatial effects use time expressions
 - `--last-in-front`, `--blend TRACK=MODE`, `--font FILE`, `--time-unit N`
 
-During import, tved reports which effects were copied. Effects it cannot reproduce are listed instead of being silently dropped. Track Motion 2D shadows are imported automatically; use `--no-track-shadow` to ignore them.
+During import, tved reports which effects were copied, how many subclips and audio track effects it read, and which effects it cannot reproduce. VEGAS 5 Audio Track FX lists and later Audio Track FX chains are reported; Pitch Shift on a track is applied as `trackpitch`, while the other track plug-ins are preserved for reference. Audio Event FX Pitch Shift is already applied per clip. Track Motion 2D shadows are imported automatically; use `--no-track-shadow` to ignore them.
+
+Imported `.veg` events also carry active-take selection, Normalize gain, event channels, Reduce Interlace Flicker, Undersample rates, and subclip ranges (including reversed subclips and Loop inferred when an event is longer than its subclip). VEGAS stretch-method numbers and resample-mode choices are not translated into tved settings; tved's own `stretch=` methods and ffmpeg's frame-rate conversion are used. Event Mute, Lock and Loop bits are not identified in `.veg` files yet (except inferred subclip repeats).
 
 ## Rendering
 
@@ -299,6 +319,7 @@ Everything except the source media is embedded in the script. Multipitch audio i
 ## Notes and limitations
 
 - VEGAS import is best-effort. Unsupported VEGAS or third-party plugins are reported and skipped.
+- Audio track FX are read and reported but not processed, except Pitch Shift which becomes `trackpitch`. Subclip ranges extending past the end of the source file use the source looping behavior instead of blank frames/silence. `deep`, `quick` and `pieces` are approximations built on ffmpeg's rubberband filter; `formants=preserved` needs rubberband.
 - Preset names are only labels. An effect called "Reset to None" is kept when its stored parameters still describe a real effect, as often happens in localized or backported projects.
 - Some NewBlue/third-party looks are approximated by preset name because their original engines are not available.
 - Complex effect chains, especially per-pixel warps and blurs, can render slowly at high resolution.
