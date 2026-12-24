@@ -216,7 +216,8 @@ enum {
     FXE_COLORFIXER, FXE_SHADOW3D,
     /* legacy tved effects, kept so older projects and the short text options still work */
     FXE_SWIRL_DEG, FXE_BULGE, FXE_WAVE_PIX, FXE_SHARPEN, FXE_UNSHARP, FXE_PIXELATE,
-    FXE_RADIALPIXELATE, FXE_ADDNOISE, FXE_MINMAX, FXE_LAYERDIM, FXE_LINESYNC, FXE_GRADBG, FXE_COLORPENCIL, FXE_MIRROR, FXE_FLIP, FXE_EDGES, FXE_CONV
+    FXE_RADIALPIXELATE, FXE_ADDNOISE, FXE_MINMAX, FXE_LAYERDIM, FXE_LINESYNC, FXE_GRADBG, FXE_COLORPENCIL, FXE_MIRROR, FXE_FLIP, FXE_EDGES, FXE_CONV,
+    FXE_LUTFILTER, FXE_BCCBULGE, FXE_WARPWAVES
 };
 #define FX_MAXP 512
 enum {
@@ -247,6 +248,7 @@ typedef struct {
     float curve_x[4][16], curve_y[4][16];
     float curve_ix[4][16], curve_iy[4][16], curve_ox[4][16], curve_oy[4][16];
     char name[80];
+    char path[2048];                 /* LUT Filter .cube path */
 } Fx;
 
 static const double TV_DEFAULT[8] = { 1.6, 0.32, 0.66, 1.0, 1.0, 0.15, 0.5, 0.0 };
@@ -572,9 +574,30 @@ static int fx_parse(Project *P, int ln, Clip *c, const char *s)
     const char *n = buf;
     Fx *f = fx_new(c);
     double *q = f->p;
+    int is_lut = !strcmp(n, "lutfilter") || !strcmp(n, "lut");
     const double *dp = (!strcmp(n, "deform") && params) ? deform_preset_lookup(params) : NULL;
-    int nv;
-    if (dp) {
+    int nv = 0;
+    if (is_lut) {
+        char rest[4096];
+        snprintf(rest, sizeof rest, "%s", params ? params : "");
+        double gain = 1; int interp = 0;
+        char *c2 = strrchr(rest, ',');
+        if (c2) {
+            double iv = 0;
+            if (parse_num(c2 + 1, &iv) && (iv == 0 || iv == 1 || iv == 2)) interp = (int)iv;
+            *c2 = 0;
+            char *c1 = strrchr(rest, ',');
+            if (c1) {
+                if (parse_num(c1 + 1, &gain)) *c1 = 0;
+                else gain = 1;
+            }
+        }
+        f->type = FXE_LUTFILTER;
+        f->ip[0] = interp;
+        f->p[0] = fx_clamp(gain, 0, 1);
+        snprintf(f->path, sizeof f->path, "%s", rest);
+        nv = 0;
+    } else if (dp) {
         memcpy(q, dp, sizeof(double) * 14);
         nv = 14;
     } else {
@@ -626,6 +649,28 @@ static int fx_parse(Project *P, int ln, Clip *c, const char *s)
         q[6] = nv > 6 ? fx_clamp(q[6], 0, 1) : 1;
         q[7] = nv > 7 ? fx_clamp(q[7], 0, 1) : 1;
         q[8] = nv > 8 ? fx_clamp(q[8], 0, 1) : 1;
+    }
+    else if (!strcmp(n, "bccbulge") || !strcmp(n, "bcc_bulge")) {
+        f->type = FXE_BCCBULGE;
+        q[0] = nv > 0 ? q[0] : 100;      /* height */
+        q[1] = nv > 1 ? q[1] : 0;        /* perspective */
+        q[2] = nv > 2 ? q[2] : 100;      /* radius */
+        q[3] = nv > 3 ? q[3] : 0;        /* taper */
+        q[4] = nv > 4 ? q[4] : 0;        /* stretch */
+        q[5] = nv > 5 ? q[5] : 0;        /* stretch angle */
+        q[6] = nv > 6 ? fx_clamp(q[6], 0, 1) : 0.5;
+        q[7] = nv > 7 ? fx_clamp(q[7], 0, 1) : 0.5;
+    }
+    else if (!strcmp(n, "warpwaves") || !strcmp(n, "s_warpwaves") || !strcmp(n, "sapphirewarps")) {
+        f->type = FXE_WARPWAVES;
+        q[0] = nv > 0 ? q[0] : 0.1;      /* amplitude */
+        q[1] = nv > 1 ? q[1] : 8.0;      /* frequency */
+        q[2] = nv > 2 ? q[2] : 45.0;     /* angle */
+        q[3] = nv > 3 ? q[3] : 90.0;     /* displace angle */
+        q[4] = nv > 4 ? q[4] : 0.0;      /* phase start */
+        q[5] = nv > 5 ? q[5] : 0.0;      /* phase speed */
+        q[6] = nv > 6 && q[6] > 0.001 ? q[6] : 1.0; /* z dist */
+        q[7] = nv > 7 ? q[7] : 2;        /* wrap mode */
     }
     else if (!strcmp(n, "vcc")) {
         f->type = FXE_COLORCORR; f->ip[0] = 1;
@@ -891,8 +936,7 @@ static int fx_parse(Project *P, int ln, Clip *c, const char *s)
             q[8] = 0; q[9] = 0;
         }
     }
-    else if (!strcmp(n, "ripple") || !strcmp(n, "stripple") || !strcmp(n, "warpwaves") ||
-             !strcmp(n, "s_warpwaves")) {
+    else if (!strcmp(n, "ripple") || !strcmp(n, "stripple")) {
         f->type = FXE_RIPPLE;
         q[0] = nv > 0 ? q[0] : 20;            /* amplitude, pixels */
         q[1] = nv > 1 ? q[1] : 1;             /* cycles per second */
@@ -1045,6 +1089,7 @@ static int fx_parse(Project *P, int ln, Clip *c, const char *s)
         if (q[0] < 1 || q[0] > 3) q[0] = 1;
     }
     else if (!strcmp(n, "edges")) { f->type = FXE_EDGES; }
+    else if (is_lut) { f->type = FXE_LUTFILTER; }
     else { perr(P, ln, "unknown effect '%s' in fx='%s'", n, s); c->nfx--; return 0; }
     return 1;
 }
@@ -2253,6 +2298,20 @@ static double ofx_get(const OfxParam *ps, int n, const char *name, double dflt)
     return p && p->nv ? p->v[0] : dflt;
 }
 
+/* OFX string values in the .veg host wrapper: u32 byte length, then UTF-16LE. */
+static int ofx_string(const OfxParam *p, char *out, size_t n)
+{
+    if (out && n) out[0] = 0;
+    if (!p || !p->raw || p->rawlen < 4) return 0;
+    uint32_t bytes = rd32(p->raw);
+    if (bytes > p->rawlen - 4) bytes = p->rawlen - 4;
+    if (bytes < 2) return 0;
+    u16_to_utf8(p->raw + 4, bytes, out, n);
+    size_t l = strlen(out);
+    while (l && (out[l - 1] == '\n' || out[l - 1] == '\r' || out[l - 1] == ' ')) out[--l] = 0;
+    return out[0] != 0;
+}
+
 static int b64val(int c)
 {
     if (c >= 'A' && c <= 'Z') return c - 'A';
@@ -2838,6 +2897,93 @@ static int fx_write_lut(const char *dir, Fx *run, int n, char *path, size_t path
     fclose(fp);
     if (!changed) { unlink(path); return 0; }
     return 1;
+}
+
+/* Write a simple thermal-camera palette fallback for VEGAS's Thermal.cube when the
+ * original .cube file is not on this machine. */
+static int write_thermal_cube(const char *path)
+{
+    if (access(path, R_OK) == 0) return 1;
+    FILE *fp = fopen(path, "w");
+    if (!fp) return 0;
+    enum { N = 33 };
+    static const double pos[6] = { 0.0, 0.18, 0.36, 0.52, 0.72, 1.0 };
+    static const double col[6][3] = {
+        { 0.00, 0.00, 0.04 }, { 0.06, 0.00, 0.35 }, { 0.48, 0.00, 0.40 },
+        { 0.96, 0.04, 0.06 }, { 1.00, 0.64, 0.00 }, { 1.00, 1.00, 0.88 }
+    };
+    fprintf(fp, "LUT_3D_SIZE %d\n", N);
+    for (int b = 0; b < N; b++)
+        for (int g = 0; g < N; g++)
+            for (int r = 0; r < N; r++) {
+                double y = (0.299 * r + 0.587 * g + 0.114 * b) / (N - 1);
+                int k = 0;
+                while (k < 4 && y > pos[k + 1]) k++;
+                double u = (y - pos[k]) / (pos[k + 1] - pos[k]);
+                if (u < 0) u = 0;
+                if (u > 1) u = 1;
+                fprintf(fp, "%.6f %.6f %.6f\n",
+                        col[k][0] + (col[k + 1][0] - col[k][0]) * u,
+                        col[k][1] + (col[k + 1][1] - col[k][1]) * u,
+                        col[k][2] + (col[k + 1][2] - col[k][2]) * u);
+            }
+    fclose(fp);
+    return 1;
+}
+
+static const char *path_base_name(const char *p)
+{
+    const char *a = strrchr(p, '/'), *b = strrchr(p, '\\');
+    return b > a ? b + 1 : a ? a + 1 : p;
+}
+
+static int lut_try_path(const char *cand, char *out, size_t n)
+{
+    if (cand && cand[0] && access(cand, R_OK) == 0) {
+        snprintf(out, n, "%s", cand);
+        return 1;
+    }
+    return 0;
+}
+
+/* Find a LUT Filter's .cube file on this machine. Imported VEGAS projects usually
+ * name a Windows path; try the project, media folders, Downloads, and finally a
+ * built-in thermal palette for missing Thermal.cube files. */
+static int lut_resolve_file(Project *P, const char *name, const char *workdir, char *out, size_t n)
+{
+    char clean[2048];
+    snprintf(clean, sizeof clean, "%s", name ? name : "");
+    for (char *p = clean; *p; p++) if (*p == '\\') *p = '/';
+    if (lut_try_path(name, out, n) || lut_try_path(clean, out, n)) return 1;
+    const char *base = path_base_name(name ? name : "");
+    if (!base[0]) return 0;
+    char cand[2400];
+    char dirs[64][2048]; int nd = 0;
+    if (P->dir[0]) snprintf(dirs[nd++], 2048, "%s", P->dir);
+    for (int i = 0; i < P->nm && nd < 60; i++) {
+        char d[2048];
+        snprintf(d, sizeof d, "%s", P->m[i].path);
+        char *sl = strrchr(d, '/');
+        char *bs = strrchr(d, '\\');
+        if (bs > sl) sl = bs;
+        if (sl) { *sl = 0; if (d[0]) snprintf(dirs[nd++], 2048, "%s", d); }
+    }
+    const char *home = getenv("HOME");
+    if (home && nd < 64) snprintf(dirs[nd++], 2048, "%s/Downloads", home);
+    for (int i = 0; i < nd; i++) {
+        snprintf(cand, sizeof cand, "%s/%s", dirs[i], base);
+        if (lut_try_path(cand, out, n)) return 1;
+    }
+    snprintf(cand, sizeof cand, "%s/%s", workdir, base);
+    if (lut_try_path(cand, out, n)) return 1;
+    if (ci_contains(base, "thermal")) {
+        snprintf(out, n, "%s/lut_thermal_fallback.cube", workdir);
+        static int warned = 0;
+        if (!warned) { warned = 1; fprintf(stderr, "tved: warning: LUT file '%s' not found; using the built-in Thermal palette\n", name); }
+        return write_thermal_cube(out);
+    }
+    fprintf(stderr, "tved: warning: LUT file not found: %s\n", name);
+    return 0;
 }
 
 static void fx_label(char *b, size_t n, int lbl, int idx, const char *suf)
@@ -3434,6 +3580,57 @@ static void fx_geq_ripple(Str *f, const Fx *e, double tofs)
           "H*%.9g+(%s)*sin(atan2(Y-H*%.9g,X-W*%.9g)))':a='alpha(X,Y)',format=yuva420p",
        cx, a.s, cy, cx, cy, a.s, cy, cx);
     sfree(&r); sfree(&a);
+}
+
+/* Sapphire WarpWaves: directional sine waves following the documented controls
+ * (Amplitude, Frequency, Angle, Displace Angle, Phase Start/Speed, Z Dist). */
+static void fx_geq_warpwaves(Str *f, const Fx *e, int w, int h, double tofs)
+{
+    double amp = e->p[0], freq = e->p[1], ang = e->p[2], disp = e->p[3];
+    double phase0 = e->p[4], speed = e->p[5], zd = e->p[6];
+    if (zd < 0.001) zd = 1;
+    if (fabs(amp) < 1e-9 && fabs(zd - 1) < 1e-9) return;
+    double cx = w / 2.0, cy = h / 2.0;
+    double th = ang * M_PI / 180.0;
+    double td = (ang + disp) * M_PI / 180.0;
+    double amp_px = amp * h;
+    Str bx = {0}, by = {0}, ph = {0}, sx = {0}, sy = {0};
+    sa(&bx, "(%.9g+(X-%.9g)*%.9g)", cx, cx, zd);
+    sa(&by, "(%.9g+(Y-%.9g)*%.9g)", cy, cy, zd);
+    sa(&ph, "(2*PI*%.9g*(((%s)-%.9g)/%.9g*%.9g+((%s)-%.9g)/%.9g*%.9g)+%.9g+%.9g*(T+%.9g))",
+       freq, bx.s, cx, (double)w, cos(th), by.s, cy, (double)h, sin(th), phase0, speed, tofs);
+    sa(&sx, "(%s+(%.9g)*sin%s*%.9g)", bx.s, amp_px, ph.s, cos(td));
+    sa(&sy, "(%s+(%.9g)*sin%s*%.9g)", by.s, amp_px, ph.s, sin(td));
+    sa(f, ",format=yuva444p16le,geq='p(%s,%s)':a='alpha(X,Y)',format=yuva420p", sx.s, sy.s);
+    sfree(&bx); sfree(&by); sfree(&ph); sfree(&sx); sfree(&sy);
+}
+
+/* Boris BCC Bulge: radial dome/depression with perspective, taper and stretch. */
+static void fx_geq_bccbulge(Str *f, const Fx *e, int w, int h)
+{
+    double height = e->p[0], persp = e->p[1], radius = e->p[2], taper = e->p[3];
+    double stretch = e->p[4], sang = e->p[5], cx = fx_clamp(e->p[6], 0, 1) * w, cy = fx_clamp(e->p[7], 0, 1) * h;
+    if (fabs(height) < 1e-9) return;
+    if (radius <= 0) radius = 0.5 * fmin(w, h);
+    double k = fx_clamp(height / fmax(radius, 1.0) * 0.65, -0.9, 0.9);
+    double pm = 100.0 / (100.0 + fx_clamp(persp, -95.0, 5000.0));
+    k *= fx_clamp(pm, 0.05, 4.0);
+    double tp = fx_clamp(taper / 100.0, -0.9, 5.0);
+    double shp = 0.5 + fmax(0.0, tp) * 1.5;
+    double st = fx_clamp(stretch / 100.0, -0.8, 0.8);
+    double ca = cos(sang * M_PI / 180.0), sn = sin(sang * M_PI / 180.0);
+    double su = 1.0 + st, sv = 1.0 - st;
+    if (su < 0.05) su = 0.05;
+    if (sv < 0.05) sv = 0.05;
+    Str u = {0}, v = {0}, r2 = {0}, sc = {0}, sx = {0}, sy = {0};
+    sa(&u, "(((X-%.9g)*%.9g+(Y-%.9g)*%.9g)/%.9g)", cx, ca, cy, sn, radius * su);
+    sa(&v, "((-(X-%.9g)*%.9g+(Y-%.9g)*%.9g)/%.9g)", cx, sn, cy, ca, radius * sv);
+    sa(&r2, "((%s)*(%s)+(%s)*(%s))", u.s, u.s, v.s, v.s);
+    sa(&sc, "(1-%.9g*if(lt(%s,1),pow(if(gt(1-%s,0),1-%s,0),%.9g),0))", k, r2.s, r2.s, r2.s, shp);
+    sa(&sx, "(%.9g+(X-%.9g)*%s)", cx, cx, sc.s);
+    sa(&sy, "(%.9g+(Y-%.9g)*%s)", cy, cy, sc.s);
+    sa(f, ",format=yuva444p16le,geq='p(%s,%s)':a='alpha(X,Y)',format=yuva420p", sx.s, sy.s);
+    sfree(&u); sfree(&v); sfree(&r2); sfree(&sc); sfree(&sx); sfree(&sy);
 }
 
 typedef struct { int shape; double power, big, t, r, g, b; } LensElem;
@@ -4548,6 +4745,29 @@ static void effects(Str *f, Project *P, Clip *c, int w, int h, const char *workd
         case FXE_RIPPLE:
             fx_geq_ripple(f, e, tofs);
             break;
+        case FXE_WARPWAVES:
+            fx_geq_warpwaves(f, e, w, h, tofs);
+            break;
+        case FXE_BCCBULGE:
+            fx_geq_bccbulge(f, e, w, h);
+            break;
+        case FXE_LUTFILTER: {
+            char lp[2400];
+            if (!lut_resolve_file(P, e->path, workdir, lp, sizeof lp)) break;
+            const char *itp = e->ip[0] == 1 ? "tetrahedral" : "trilinear";
+            double gain = fx_clamp(e->p[0], 0, 1);
+            if (gain <= 0) break;
+            if (gain < 0.999) {
+                sa(f, ",format=rgba,split[%s][%s];", l2, l3);
+                sa(f, "[%s]lut3d=file=", l3); fesc(f, lp);
+                sa(f, ":interp=%s[%s];", itp, l3);
+                sa(f, "[%s][%s]blend=all_mode=normal:all_opacity=%.5f,format=rgba", l2, l3, gain);
+            } else {
+                sa(f, ",format=rgba,lut3d=file="); fesc(f, lp);
+                sa(f, ":interp=%s", itp);
+            }
+            break;
+        }
         case FXE_PINCH: {
             double a1 = e->tween ? e->p2[0] : e->p[0];
             if (fabs(e->p[0]) <= 0.0001 && fabs(a1) <= 0.0001) break;
@@ -6683,6 +6903,7 @@ typedef struct {
     float curve_ix[4][16], curve_iy[4][16], curve_ox[4][16], curve_oy[4][16];
     double prm[24];
     int ip[4];
+    char path[2048];                 /* OFX LUT Filter .cube path */
 } VFx;
 
 /* The Color Curves Property is a UTF-16 base64 string containing:
@@ -7572,6 +7793,53 @@ static void ofx_effect(VFx *v, const char *id, const char *preset, const OfxPara
         v->type = VFX_NOOP;
         return;
     }
+    if (ci_contains(id, ":lutfilter") || ci_contains(id, "lut filter")) {
+        /* VEGAS Pro 15+ LUT Filter: .cube path, interpolation and strength. */
+        char path[2048] = "";
+        if (!ofx_string(ofx_find(ps, np, "LUTFilename"), path, sizeof path))
+            ofx_string(ofx_find(ps, np, "LUTName"), path, sizeof path);
+        v->type = FXE_LUTFILTER;
+        v->orig_type = FXE_LUTFILTER;
+        snprintf(v->path, sizeof v->path, "%s", path);
+        v->prm[0] = fx_clamp(ofx_get(ps, np, "Gain", 1), 0, 1);
+        v->ip[0] = (int)ofx_get(ps, np, "Interpolation", 0) == 1 ? 1 : 0;
+        if (!v->path[0] || v->prm[0] <= 1e-9) v->type = VFX_NOOP;
+        return;
+    }
+    if (ci_contains(id, "bcc3bulge") || ci_contains(id, "bcc3_bulge") ||
+        ci_contains(id, "bcc_bulge") || ci_contains(id, "bcc+ bulge")) {
+        /* Boris BCC Bulge: Center Point, Height, Perspective, Radius, Taper, Stretch, Stretch Angle. */
+        const OfxParam *cp = ofx_find(ps, np, "ParamID.3");
+        if (!cp) cp = ofx_find(ps, np, "Center Point");
+        v->type = FXE_BCCBULGE;
+        v->orig_type = FXE_BCCBULGE;
+        v->prm[6] = cp && cp->nv >= 2 ? fx_clamp(cp->v[0], 0, 1) : 0.5;
+        v->prm[7] = cp && cp->nv >= 2 ? fx_clamp(cp->v[1], 0, 1) : 0.5;
+        v->prm[0] = ofx_get(ps, np, "ParamID.4", ofx_get(ps, np, "Height", 100));
+        v->prm[1] = ofx_get(ps, np, "ParamID.5", ofx_get(ps, np, "Perspective", 0));
+        v->prm[2] = ofx_get(ps, np, "ParamID.6", ofx_get(ps, np, "Radius", 100));
+        v->prm[3] = ofx_get(ps, np, "ParamID.7", ofx_get(ps, np, "Taper", 0));
+        v->prm[4] = ofx_get(ps, np, "ParamID.8", ofx_get(ps, np, "Stretch", 0));
+        v->prm[5] = ofx_get(ps, np, "ParamID.9", ofx_get(ps, np, "Stretch Angle", 0));
+        if (fabs(v->prm[0]) < 1e-9) v->type = VFX_NOOP;
+        return;
+    }
+    if (ci_contains(id, "s_warpwaves")) {
+        /* GenArts Sapphire WarpWaves, controls from the Sapphire OFX documentation. */
+        v->type = FXE_WARPWAVES;
+        v->orig_type = FXE_WARPWAVES;
+        v->prm[0] = ofx_get(ps, np, "Amplitude", 0.1);
+        v->prm[1] = ofx_get(ps, np, "Frequency", 8);
+        v->prm[2] = ofx_get(ps, np, "Angle", 45);
+        v->prm[3] = ofx_get(ps, np, "Displace Angle", 90);
+        v->prm[4] = ofx_get(ps, np, "Phase Start", 0);
+        v->prm[5] = ofx_get(ps, np, "Phase Speed", 0);
+        v->prm[6] = ofx_get(ps, np, "Z Dist", 1);
+        if (v->prm[6] < 0.001) v->prm[6] = 1;
+        v->prm[7] = ofx_get(ps, np, "Wrap X", 2);
+        if (fabs(v->prm[0]) < 1e-9 && fabs(v->prm[6] - 1) < 1e-9) v->type = VFX_NOOP;
+        return;
+    }
     if (ci_contains(id, ":flip")) {
         v->type = FXE_FLIP;
         v->prm[0] = ci_contains(preset, "vertical") && !ci_contains(preset, "horizontal") ? 2 : 1;
@@ -7831,9 +8099,8 @@ static void ofx_effect(VFx *v, const char *id, const char *preset, const OfxPara
     } else if (ci_contains(id, "genarts.sapphire.distort.s_shake")) {
         v->type = FXE_WIGGLE;
         v->prm[0] = 30; v->prm[1] = 1.5; v->prm[2] = 0.9;
-    } else if (ci_contains(id, "genarts.sapphire.distort.s_warpwaves") ||
-               ci_contains(id, "genarts.sapphire.distort.s_warpuddle")) {
-        /* S_WarpWaves, S_WarpPuddle and NewBlue STRipple use the radial ripple below. */
+    } else if (ci_contains(id, "genarts.sapphire.distort.s_warpuddle")) {
+        /* S_WarpPuddle and NewBlue STRipple use the radial ripple below. */
         v->type = FXE_RIPPLE;
         v->orig_type = FXE_RIPPLE;
         v->prm[0] = 20; v->prm[1] = 1; v->prm[2] = 20;
@@ -9584,6 +9851,9 @@ static const char *vfx_type_name(int t)
     case FXE_FISHEYE: return "V4 Fish Eye";
     case FXE_DUOCHROME: return "AE DuoChrome";
     case FXE_COLORFIXER: return "Color Fixer Pro";
+    case FXE_LUTFILTER: return "LUT Filter";
+    case FXE_BCCBULGE: return "BCC Bulge";
+    case FXE_WARPWAVES: return "Sapphire WarpWaves";
     case FXE_SHADOW3D: return "3D Shadow";
     case FXE_MIRROR: return "Mirror";
     case FXE_FLIP: return "Flip";
@@ -9683,6 +9953,24 @@ static void emit_vfx(Str *b, const VFx *v, int video_levels)
     case FXE_COLORFIXER:
         sa(b, " fx=\"colorfixer:%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g\"",
            q[0], q[1], q[2], q[3], q[4], q[5], q[6], q[7], q[8]);
+        break;
+    case FXE_LUTFILTER: {
+        sa(b, " fx=\"lutfilter:");
+        for (const char *p = v->path; *p; p++) {
+            if (*p == '\\' || *p == '"') sa(b, "\\%c", *p);
+            else if (*p == '\n' || *p == '\r') continue;
+            else sa(b, "%c", *p);
+        }
+        sa(b, ",%.9g,%d\"", v->prm[0], v->ip[0]);
+        break;
+    }
+    case FXE_BCCBULGE:
+        sa(b, " fx=\"bccbulge:%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g\"",
+           q[0], q[1], q[2], q[3], q[4], q[5], q[6], q[7]);
+        break;
+    case FXE_WARPWAVES:
+        sa(b, " fx=\"warpwaves:%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%d\"",
+           q[0], q[1], q[2], q[3], q[4], q[5], q[6], (int)q[7]);
         break;
     case FXE_LAB: sa(b, " fx=\"lab:%.9g,%.9g,%.9g,%d,%.9g\"", v->lum, v->a, v->b, v->invert, v->desat); break;
     case FXE_GRADIENT:
@@ -11038,7 +11326,7 @@ static const char *EXAMPLE =
 "video 3  5.0  0.5   clip  in=3 fx=\"sepia:0.7,0.2,0.8,0.65,0.5\" fx=\"gradient:0.8,2,0,0,0,0,1,1,1,1\"\n"
 "video 3  5.5  0.5   clip  in=4 fx=\"vswirl:1,0,0,1,1\" fx=\"vwave:2,2,0.02,0.02,0,0\" fx=\"cookie:0,0,0.3,0.05,0.02,1,1,0.5,0.5,1,0.5,0.2\"\n"
 "# more: bulge=0.6 (fisheye) / bulge=-0.6 (pinch) blur=4 sharpen=1 pixelate=12 mirror=left edges=1 shadow=1\n"
-"#       fx=\"ripple:20,1,20,0.5,0.5,0\" (S_WarpWaves/STRipple radial ripple)\n"
+"#       fx=\"warpwaves:0.15,0.5,180,90,0,2,1\" (Sapphire WarpWaves; see help)\n"
 "#       fadein=0.5,smooth fadeout=0.8,fast\n"
 "# audio: vibrato=6,0.5 tremolo=8 echo=250,0.4 reverb=0.5 chorus=1 flanger=1 phaser=1\n"
 "#        bass=8 treble=-6 lowpass=800 highpass=300 crush=6 fadein=0.2 fadeout=0.5\n"
@@ -11162,6 +11450,9 @@ static void usage(void)
          "  fx=\"NAME[:numbers]\"  any Vegas effect, repeatable and applied in order:\n"
          "    invert=A gray=A hsl=H,S,L sepia=A or sepia=STRENGTH,FALLOFF,R,G,B\n"
          "    colorfixer=CORR,SAT,BRIGHT,GAMMA,MINB,MAXW,R,G,B  NewBlue Color Fixer Pro\n"
+         "    lutfilter=FILE,GAIN,INTERP  VEGAS LUT Filter (.cube; INTERP 0 linear, 1 tetrahedral)\n"
+         "    bccbulge=HEIGHT,PERSP,RADIUS,TAPER,STRETCH,ANGLE,CX,CY  Boris BCC Bulge\n"
+         "    warpwaves=AMP,FREQ,ANGLE,DISPLACE,PHASE,SPEED,ZDIST  Sapphire WarpWaves\n"
          "    bricon=BRIGHT,CONTRAST[,CENTER] matrix=12 values lab=L,A,B,INVERT,DESAT\n"
          "    vcc=LOW_U,LOW_V,MID_U,MID_V,HIGH_U,HIGH_V,SAT,POWER,GAIN,OFFSET  measured Color Corrector\n"
          "    vbal=R,G,B,TYPE(0 highlights 1 midtones 2 shadow)  vsat=AMOUNT,CENTER,HALFSPREAD,LOW,HIGH\n"
@@ -11185,7 +11476,8 @@ static void usage(void)
          "    vswirl=AMOUNT,CX,CY,SX,SY[,LINEAR]  Vegas Swirl (LINEAR=1: linear falloff)\n"
          "    vwave=H_SPEED,H_FREQ,H_AMP,H_PHASE,V_SPEED,V_FREQ,V_AMP,V_PHASE[,SEPARATE[,NO_CLIP]]\n"
          "             Vegas Wave; six-value VF,HF,VA,HA,VP,HP is also accepted; flags accept 0/1 or true/false\n"
-         "    ripple=AMP,HZ,WAVELENGTH,CX,CY,PHASE  radial ripple\n"
+         "    ripple=AMP,HZ,WAVELENGTH,CX,CY,PHASE  radial ripple (Sapphire S_WarpPuddle/STRipple)\n"
+         "    warpwaves...  Sapphire directional wave warp (see above)\n"
          "    cookie=SHAPE,METHOD,SIZE,FEATHER,BORDER,REPX,REPY,CX,CY,R,G,B\n"
          "    spherize=AMOUNT,CX,CY,SX,SY vpinch=AMOUNT,CX,CY,SX,SY\n"
          "             SX/SY are VEGAS Scaling: 1.0 reaches the frame edge, 0.5 is half frame\n"
