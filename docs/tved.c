@@ -213,7 +213,7 @@ enum {
     FXE_ECHO, FXE_SHAKE, FXE_VIGNETTE, FXE_CROP,
     FXE_LEVELS, FXE_CHROMAKEY, FXE_VBAL, FXE_VSAT,
     FXE_GHOST, FXE_LINEDRAW, FXE_GLOWPRO, FXE_WIGGLE, FXE_FISHEYE, FXE_DUOCHROME,
-    FXE_SHADOW3D,
+    FXE_COLORFIXER, FXE_SHADOW3D,
     /* legacy tved effects, kept so older projects and the short text options still work */
     FXE_SWIRL_DEG, FXE_BULGE, FXE_WAVE_PIX, FXE_SHARPEN, FXE_UNSHARP, FXE_PIXELATE,
     FXE_RADIALPIXELATE, FXE_ADDNOISE, FXE_MINMAX, FXE_LAYERDIM, FXE_LINESYNC, FXE_GRADBG, FXE_COLORPENCIL, FXE_MIRROR, FXE_FLIP, FXE_EDGES, FXE_CONV
@@ -614,6 +614,18 @@ static int fx_parse(Project *P, int ln, Clip *c, const char *s)
         f->type = FXE_LAB; q[0] = nv > 0 ? q[0] : 1; q[1] = nv > 1 ? q[1] : 0; q[2] = nv > 2 ? q[2] : 0;
         f->ip[0] = nv > 3 && q[3] != 0;
         q[4] = nv > 4 ? fx_clamp(q[4], 0, 1) : 0;
+    }
+    else if (!strcmp(n, "colorfixer") || !strcmp(n, "colorfixerpro") || !strcmp(n, "newbluecolorfixer")) {
+        f->type = FXE_COLORFIXER;
+        q[0] = nv > 0 ? fx_clamp(q[0], 0, 1) : 0;
+        q[1] = nv > 1 ? fx_clamp(q[1], -1, 1) : 0;
+        q[2] = nv > 2 ? fx_clamp(q[2], -1, 1) : 0;
+        q[3] = nv > 3 ? fx_clamp(q[3], 0, 1) : 0;
+        q[4] = nv > 4 ? fx_clamp(q[4], 0, 1) : 0;
+        q[5] = nv > 5 ? fx_clamp(q[5], 0, 1) : 1;
+        q[6] = nv > 6 ? fx_clamp(q[6], 0, 1) : 1;
+        q[7] = nv > 7 ? fx_clamp(q[7], 0, 1) : 1;
+        q[8] = nv > 8 ? fx_clamp(q[8], 0, 1) : 1;
     }
     else if (!strcmp(n, "vcc")) {
         f->type = FXE_COLORCORR; f->ip[0] = 1;
@@ -2285,7 +2297,7 @@ static int fx_is_point(const Fx *f)
     case FXE_MATRIX: return f->ip[3] == 0;
     case FXE_BRICON: return fabs(fx_bricon_slope(f)) <= 4.0;
     case FXE_LAB: case FXE_COLORCORR: case FXE_GRADIENT:
-    case FXE_CURVES: case FXE_LEVELS:
+    case FXE_CURVES: case FXE_LEVELS: case FXE_COLORFIXER:
     case FXE_VBAL: case FXE_VSAT:
         return 1;
     case FXE_SECCC:
@@ -2631,6 +2643,39 @@ static void fx_point(const Fx *f, double c[3])
         lin[2] = 0.0556434 * X - 0.2040259 * Y + 1.0572252 * Z;
         for (int i = 0; i < 3; i++)
             c[i] = lin[i] <= 0.0031308 ? 12.92 * lin[i] : 1.055 * pow(lin[i], 1.0 / 2.4) - 0.055;
+        break;
+    }
+    case FXE_COLORFIXER: {
+        /* NewBlue Color Fixer Pro: color correction, saturation, brightness, film gamma,
+         * and Min Black / Max White output range. */
+        double corr = fx_clamp(p[0], 0, 1);
+        double sat = fx_clamp(p[1], -1, 1);
+        double bright = fx_clamp(p[2], -1, 1);
+        double gam = fx_clamp(p[3], 0, 1);
+        double minb = fx_clamp(p[4], 0, 1);
+        double maxw = fx_clamp(p[5], 0, 1);
+        double sr = fx_clamp(p[6], 0, 1), sg = fx_clamp(p[7], 0, 1), sb = fx_clamp(p[8], 0, 1);
+        if (corr > 1e-9) {
+            double sy = 0.299 * sr + 0.587 * sg + 0.114 * sb;
+            double gr = sr > 1e-4 && sy > 1e-4 ? sy / sr : 1.0;
+            double gg = sg > 1e-4 && sy > 1e-4 ? sy / sg : 1.0;
+            double gb = sb > 1e-4 && sy > 1e-4 ? sy / sb : 1.0;
+            c[0] *= 1 + corr * (gr - 1);
+            c[1] *= 1 + corr * (gg - 1);
+            c[2] *= 1 + corr * (gb - 1);
+        }
+        double y = 0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2];
+        for (int i = 0; i < 3; i++) c[i] = y + (c[i] - y) * (1 + sat);
+        if (fabs(bright) > 1e-9) for (int i = 0; i < 3; i++) c[i] += bright * 0.5;
+        if (gam > 1e-9) {
+            for (int i = 0; i < 3; i++) {
+                double v = fx_clamp(c[i], 0, 1);
+                double sm = v * v * (3 - 2 * v);
+                c[i] = v + gam * (sm - v);
+            }
+        }
+        if (maxw < minb + 1e-6) maxw = minb + 1e-6;
+        for (int i = 0; i < 3; i++) c[i] = fx_clamp(minb + c[i] * (maxw - minb), 0, 1);
         break;
     }
     case FXE_GRADIENT: {
@@ -7856,6 +7901,19 @@ static void ofx_effect(VFx *v, const char *id, const char *preset, const OfxPara
         v->orig_type = FXE_RIPPLE;
         v->prm[0] = 20; v->prm[1] = 1; v->prm[2] = 20;
         v->prm[3] = 0.5; v->prm[4] = 0.5; v->prm[5] = 0;
+    } else if (ci_contains(id, "escolorfixerpro") || ci_contains(id, "colorfixerpro")) {
+        v->type = FXE_COLORFIXER;
+        v->prm[0] = fx_clamp(ofx_get(ps, np, "Correction", 0), 0, 1);
+        v->prm[1] = fx_clamp(ofx_get(ps, np, "Saturation", 0), -1, 1);
+        v->prm[2] = fx_clamp(ofx_get(ps, np, "Brightness", 0), -1, 1);
+        v->prm[3] = fx_clamp(ofx_get(ps, np, "FilmGamma", ofx_get(ps, np, "Film Gamma", 0)), 0, 1);
+        v->prm[4] = fx_clamp(ofx_get(ps, np, "MinBlack", ofx_get(ps, np, "Min Black", 0)), 0, 1);
+        v->prm[5] = fx_clamp(ofx_get(ps, np, "MaxWhite", ofx_get(ps, np, "Max White", 1)), 0, 1);
+        const OfxParam *sc = ofx_find(ps, np, "Sample");
+        if (!sc) sc = ofx_find(ps, np, "Color");
+        v->prm[6] = sc && sc->nv >= 3 ? sc->v[0] : 1;
+        v->prm[7] = sc && sc->nv >= 3 ? sc->v[1] : 1;
+        v->prm[8] = sc && sc->nv >= 3 ? sc->v[2] : 1;
     } else if (ci_contains(id, "newblue")) {
         v->type = FXE_COLORCORR;
         for (int i = 0; i < 12; i++) v->mtx[i] = i % 5 == 0 ? 1.0f : 0.0f;
@@ -8145,6 +8203,37 @@ static void parse_vfx_one(const uint8_t *b, size_t bl, VFx *v)
                 else m = 1;
                 v->type = FXE_MIRROR;
                 v->prm[0] = m;
+            }
+        } else if (!strcmp(plug, "0a120792-0a86-439e-af2c-c92b85cfdd8f")) {
+            /* NewBlue Video Essentials V: Color Fixer Pro (DXT). Its settings block
+             * stores 32-bit values at 8-byte strides: sample color, correction,
+             * saturation, brightness, film gamma, min black, max white. */
+            size_t pl = 0;
+            const uint8_t *pp = dxt_params(b, bl, &pl);
+            if (pp && pl >= 64) {
+                unsigned col = nb_u32(pp, pl, 0, 1, 0xffffff);
+                double corr = nb_param(pp, pl, 0, 2, 0);
+                double sraw = nb_param(pp, pl, 0, 3, 0.5);
+                double braw = nb_param(pp, pl, 0, 4, 0.5);
+                double gamma = nb_param(pp, pl, 0, 5, 0);
+                double minb = nb_param(pp, pl, 0, 6, 0);
+                double maxw = nb_param(pp, pl, 0, 7, 1);
+                v->type = FXE_COLORFIXER;
+                v->orig_type = FXE_COLORFIXER;
+                v->prm[0] = fx_clamp(corr, 0, 1);
+                v->prm[1] = fx_clamp((sraw - 0.5) * 2.0, -1, 1);
+                v->prm[2] = fx_clamp((braw - 0.5) * 2.0, -1, 1);
+                v->prm[3] = fx_clamp(gamma, 0, 1);
+                v->prm[4] = fx_clamp(minb, 0, 1);
+                v->prm[5] = fx_clamp(maxw, 0, 1);
+                v->prm[6] = ((col >> 16) & 255) / 255.0;
+                v->prm[7] = ((col >> 8) & 255) / 255.0;
+                v->prm[8] = (col & 255) / 255.0;
+                if (v->prm[0] < 1e-6 && fabs(v->prm[1]) < 1e-6 && fabs(v->prm[2]) < 1e-6 &&
+                    v->prm[3] < 1e-6 && v->prm[4] < 1e-6 && fabs(v->prm[5] - 1) < 1e-6)
+                    v->type = VFX_NOOP;
+            } else {
+                v->type = VFX_UNKNOWN;
             }
         } else if (!strcmp(plug, FX_SOFTLIGHT_DXT)) {
             v->type = FXE_GLOW;
@@ -9494,6 +9583,7 @@ static const char *vfx_type_name(int t)
     case FXE_WIGGLE: return "ME Wiggle";
     case FXE_FISHEYE: return "V4 Fish Eye";
     case FXE_DUOCHROME: return "AE DuoChrome";
+    case FXE_COLORFIXER: return "Color Fixer Pro";
     case FXE_SHADOW3D: return "3D Shadow";
     case FXE_MIRROR: return "Mirror";
     case FXE_FLIP: return "Flip";
@@ -9589,6 +9679,10 @@ static void emit_vfx(Str *b, const VFx *v, int video_levels)
             for (int i = 0; i < 12; i++) sa(b, "%s%.9g", i ? "," : "", v->mtx[i]);
             sa(b, "\"");
         }
+        break;
+    case FXE_COLORFIXER:
+        sa(b, " fx=\"colorfixer:%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g\"",
+           q[0], q[1], q[2], q[3], q[4], q[5], q[6], q[7], q[8]);
         break;
     case FXE_LAB: sa(b, " fx=\"lab:%.9g,%.9g,%.9g,%d,%.9g\"", v->lum, v->a, v->b, v->invert, v->desat); break;
     case FXE_GRADIENT:
@@ -9864,7 +9958,7 @@ static int vfx_tweenable_type(int t)
 {
     switch (t) {
     case FXE_INVERT: case FXE_GRAY: case FXE_HSL: case FXE_SEPIA:
-    case FXE_BRICON: case FXE_LAB:
+    case FXE_BRICON: case FXE_LAB: case FXE_COLORFIXER:
     case FXE_PINCH: case FXE_SPHERIZE: case FXE_SWIRL:
     case FXE_WAVE: case FXE_TV:
         return 1;
@@ -11067,6 +11161,7 @@ static void usage(void)
          "  punch=A       0..2 contrast+colour boost  chmix=9 weights  channel mixer\n"
          "  fx=\"NAME[:numbers]\"  any Vegas effect, repeatable and applied in order:\n"
          "    invert=A gray=A hsl=H,S,L sepia=A or sepia=STRENGTH,FALLOFF,R,G,B\n"
+         "    colorfixer=CORR,SAT,BRIGHT,GAMMA,MINB,MAXW,R,G,B  NewBlue Color Fixer Pro\n"
          "    bricon=BRIGHT,CONTRAST[,CENTER] matrix=12 values lab=L,A,B,INVERT,DESAT\n"
          "    vcc=LOW_U,LOW_V,MID_U,MID_V,HIGH_U,HIGH_V,SAT,POWER,GAIN,OFFSET  measured Color Corrector\n"
          "    vbal=R,G,B,TYPE(0 highlights 1 midtones 2 shadow)  vsat=AMOUNT,CENTER,HALFSPREAD,LOW,HIGH\n"
